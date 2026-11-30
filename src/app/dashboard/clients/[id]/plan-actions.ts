@@ -164,7 +164,7 @@ export async function completeSession(
 
   await prisma.clientPlanSession.update({
     where: { id: sessionId },
-    data: { completedAt: new Date(), notes: notes?.trim() || null },
+    data: { completedAt: new Date(), ...(notes !== undefined && { notes: notes.trim() || null }) },
   });
 
   return { success: true };
@@ -186,6 +186,29 @@ export async function uncompleteSession(
   });
 
   return { success: true };
+}
+
+const MAX_SESSION_NOTE = 2000;
+
+/** Nota della singola seduta: si può scrivere prima o dopo averla fatta. Vuota = la toglie. */
+export async function updateSessionNotes(
+  sessionId: string,
+  notes: string
+): Promise<{ success: boolean; plan?: ClientPlanDTO; error?: string }> {
+  const { tenantId } = await getTenantContext();
+
+  const value = notes.trim();
+  if (value.length > MAX_SESSION_NOTE) return { success: false, error: "La nota è troppo lunga (massimo 2000 caratteri)." };
+
+  const session = await prisma.clientPlanSession.findFirst({
+    where: { id: sessionId, plan: { tenantId } },
+    select: { id: true, planId: true },
+  });
+  if (!session) return { success: false, error: "Seduta non trovata." };
+
+  await prisma.clientPlanSession.update({ where: { id: session.id }, data: { notes: value || null } });
+
+  return { success: true, plan: toPlanDTO(await prisma.clientPlan.findUniqueOrThrow({ where: { id: session.planId }, include: planInclude })) };
 }
 
 const METHODS: PlanPaymentMethod[] = ["CASH", "CARD", "TRANSFER", "OTHER"];

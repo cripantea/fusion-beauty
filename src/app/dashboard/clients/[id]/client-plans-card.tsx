@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ChevronDown, ChevronUp, Link2, Plus, Trash2, Undo2, Wallet } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Link2, Plus, StickyNote, Trash2, Undo2, Wallet } from "lucide-react";
 import { useEffect, useState, useTransition } from "react";
 import { toast } from "sonner";
 
@@ -29,7 +29,9 @@ import {
   addPlanPayment,
   removePlanPayment,
   updatePlanStatus,
+  updateSessionNotes,
   type ClientPlanDTO,
+  type ClientPlanSessionDTO,
   type PlanPaymentMethod,
 } from "./plan-actions";
 
@@ -285,6 +287,55 @@ function PlanPaymentDialog({
   );
 }
 
+// ── Session note ──────────────────────────────────────────────────────────────
+
+/** Nota di una seduta: si apre sotto la riga, senza finestre. */
+function SessionNoteEditor({
+  session,
+  onClose,
+  onSaved,
+}: {
+  session: ClientPlanSessionDTO;
+  onClose: () => void;
+  onSaved: (plan: ClientPlanDTO) => void;
+}) {
+  const [text, setText] = useState(session.notes ?? "");
+  const [isPending, startTransition] = useTransition();
+
+  function save() {
+    startTransition(async () => {
+      const result = await updateSessionNotes(session.id, text);
+      if (!result.success || !result.plan) {
+        toast.error(result.error ?? "Nota non salvata.");
+        return;
+      }
+      onSaved(result.plan);
+      onClose();
+      toast.success(text.trim() ? "Nota salvata." : "Nota tolta.");
+    });
+  }
+
+  return (
+    <div className="space-y-2 px-3 pb-2 pl-11">
+      <Textarea
+        autoFocus
+        rows={3}
+        maxLength={2000}
+        aria-label={`Nota della seduta ${session.sessionNumber}`}
+        placeholder="Zona trattata, parametri, reazioni..."
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <div className="flex justify-end gap-2">
+        <Button size="sm" variant="outline" onClick={onClose} disabled={isPending}>Annulla</Button>
+        <Button size="sm" onClick={save} disabled={isPending || text.trim() === (session.notes ?? "")}>
+          {isPending ? "Salvataggio..." : "Salva nota"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 // ── Single plan card ──────────────────────────────────────────────────────────
 
 function PlanCard({
@@ -302,6 +353,7 @@ function PlanCard({
   const [payOpen, setPayOpen] = useState(false);
   const [linkTarget, setLinkTarget] = useState<PaymentLinkTarget | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [noteSessionId, setNoteSessionId] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
 
   const completed = plan.sessions.filter((s) => s.completedAt !== null).length;
@@ -453,40 +505,58 @@ function PlanCard({
             {plan.sessions.map((session) => {
               const isDone = session.completedAt !== null;
               return (
-                <button
-                  key={session.id}
-                  type="button"
-                  disabled={isPending || plan.status !== "ACTIVE"}
-                  onClick={() => handleToggleSession(session.id, isDone)}
-                  className={cn(
-                    "flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors",
-                    plan.status === "ACTIVE" && "hover:bg-muted/50",
-                    isDone ? "text-foreground" : "text-muted-foreground"
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "flex size-5 shrink-0 items-center justify-center rounded-full border text-[10px]",
-                      isDone
-                        ? "border-primary bg-primary text-primary-foreground"
-                        : "border-border bg-background"
-                    )}
-                  >
-                    {isDone ? <Check className="size-3" strokeWidth={2.5} /> : session.sessionNumber}
-                  </span>
-                  <span className="flex-1 text-left">
-                    Seduta {session.sessionNumber}
-                    {session.notes ? <span className="ml-1 opacity-60">— {session.notes}</span> : null}
-                  </span>
-                  {isDone && session.completedAt && (
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {dateFormatter.format(new Date(session.completedAt))}
-                    </span>
-                  )}
-                  {isDone && plan.status === "ACTIVE" && (
-                    <Undo2 className="size-3.5 shrink-0 text-muted-foreground/50" />
-                  )}
-                </button>
+                <div key={session.id}>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={isPending || plan.status !== "ACTIVE"}
+                      onClick={() => handleToggleSession(session.id, isDone)}
+                      className={cn(
+                        "flex min-w-0 flex-1 items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors",
+                        plan.status === "ACTIVE" && "hover:bg-muted/50",
+                        isDone ? "text-foreground" : "text-muted-foreground"
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "flex size-5 shrink-0 items-center justify-center rounded-full border text-[10px]",
+                          isDone
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-border bg-background"
+                        )}
+                      >
+                        {isDone ? <Check className="size-3" strokeWidth={2.5} /> : session.sessionNumber}
+                      </span>
+                      <span className="flex-1 text-left">
+                        Seduta {session.sessionNumber}
+                      </span>
+                      {isDone && session.completedAt && (
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {dateFormatter.format(new Date(session.completedAt))}
+                        </span>
+                      )}
+                      {isDone && plan.status === "ACTIVE" && (
+                        <Undo2 className="size-3.5 shrink-0 text-muted-foreground/50" />
+                      )}
+                    </button>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className={cn("size-8 shrink-0", session.notes ? "text-primary" : "text-muted-foreground/50")}
+                      title={session.notes ? "Modifica nota" : "Aggiungi nota"}
+                      aria-label={`${session.notes ? "Modifica" : "Aggiungi"} nota della seduta ${session.sessionNumber}`}
+                      onClick={() => setNoteSessionId(noteSessionId === session.id ? null : session.id)}
+                    >
+                      <StickyNote className="size-4" />
+                    </Button>
+                  </div>
+                  {noteSessionId === session.id ? (
+                    <SessionNoteEditor session={session} onClose={() => setNoteSessionId(null)} onSaved={onUpdated} />
+                  ) : session.notes ? (
+                    <p className="whitespace-pre-wrap break-words px-3 pb-2 pl-11 text-xs text-muted-foreground">{session.notes}</p>
+                  ) : null}
+                </div>
               );
             })}
           </div>
