@@ -61,19 +61,55 @@ function authHeaders(): Record<string, string> {
 
 type JsonResult = { ok: true; status: number; data: Record<string, unknown> | null } | { ok: false; error: string };
 
+/**
+ * Errori in cui la connessione non si è nemmeno aperta: la richiesta non è partita,
+ * quindi riprovare non rischia di mandare due volte lo stesso messaggio.
+ */
+const CONNECT_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+const RETRY_DELAYS_MS = [2_000, 8_000];
+
+/** Codice della causa di "fetch failed" (es. ECONNREFUSED), se c'è. */
+function causeCode(err: unknown): string | null {
+  const cause = (err as { cause?: { code?: unknown; errors?: { code?: unknown }[] } } | null)?.cause;
+  if (typeof cause?.code === "string") return cause.code;
+  const inner = cause?.errors?.find((e) => typeof e?.code === "string");
+  return typeof inner?.code === "string" ? inner.code : null;
+}
+
 async function request(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<JsonResult> {
-  try {
-    const res = await fetch(`${FUSION_WA_BASE_URL}${path}`, {
-      method: init.method ?? (init.body ? "POST" : "GET"),
-      headers: { ...authHeaders(), ...(init.body ? { "Content-Type": "application/json" } : {}) },
-      ...(init.body ? { body: JSON.stringify(init.body) } : {}),
-      cache: "no-store",
-      signal: AbortSignal.timeout(init.timeoutMs ?? 15_000),
-    });
-    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    return { ok: true, status: res.status, data };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Fusion WA non raggiungibile." };
+  const method = init.method ?? (init.body ? "POST" : "GET");
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await fetch(`${FUSION_WA_BASE_URL}${path}`, {
+        method,
+        headers: { ...authHeaders(), ...(init.body ? { "Content-Type": "application/json" } : {}) },
+        ...(init.body ? { body: JSON.stringify(init.body) } : {}),
+        cache: "no-store",
+        signal: AbortSignal.timeout(init.timeoutMs ?? 15_000),
+      });
+      const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      return { ok: true, status: res.status, data };
+    } catch (err) {
+      const code = causeCode(err);
+      // Le letture si possono sempre ripetere; un invio solo se la connessione non si è aperta.
+      const retriable = method === "GET" ? !(err instanceof Error && err.name === "TimeoutError") : code !== null && CONNECT_ERROR_CODES.has(code);
+      if (retriable && attempt < RETRY_DELAYS_MS.length) {
+        console.warn(`[fusion-wa] ${method} ${path.split("?")[0]} non riuscito (${code ?? (err as Error)?.message}), nuovo tentativo ${attempt + 1}`);
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+      const message = err instanceof Error ? err.message : "Fusion WA non raggiungibile.";
+      console.error(`[fusion-wa] ${method} ${path.split("?")[0]} fallito: ${message}${code ? ` (${code})` : ""}`);
+      return { ok: false, error: code ? `${message} (${code})` : message };
+    }
   }
 }
 
