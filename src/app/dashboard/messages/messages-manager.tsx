@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
+import { friendlyWhatsappError } from "@/lib/whatsapp-errors";
 
 import {
   getApprovedTemplates,
@@ -39,20 +40,6 @@ function shortTime(iso: string) {
 
 function firstNameOf(name: string) {
   return name.startsWith("+") ? "" : name.split(" ")[0] ?? "";
-}
-
-/** Spiegazione semplice al posto dell'errore tecnico di Meta. */
-function friendlyError(error: string | null) {
-  const text = (error ?? "").toLowerCase();
-  if (/fetch failed|non raggiungibile|timeout|aborted|econn|enotfound|eai_again/.test(text)) {
-    return "Non partito: per un momento il collegamento con WhatsApp non ha risposto. Il numero è giusto, rimandalo.";
-  }
-  if (/131026|not a valid whatsapp|undeliverable|non ha whatsapp/.test(text)) {
-    return "Non consegnato: WhatsApp l'ha rifiutato (succede se la cliente ha bloccato il numero o non ha aggiornato l'app). Il numero di solito è giusto: chiamala o riprova più tardi.";
-  }
-  if (/131049|marketing|limit/.test(text)) return "Non consegnato: WhatsApp ha bloccato il messaggio per troppi invii promozionali. Riprova tra qualche giorno.";
-  if (/131047|24|re-engagement|window/.test(text)) return "Non consegnato: è passato troppo tempo dall'ultimo messaggio della cliente. Usa un messaggio pronto.";
-  return "Non consegnato. Controlla il numero o riprova più tardi.";
 }
 
 function initials(name: string) {
@@ -399,7 +386,7 @@ function Bubble({ message }: { message: MessageDTO }) {
         </p>
         {message.status === "FAILED" ? (
           <p className="mt-1 text-[11px] text-red-600" title={message.error ?? undefined}>
-            {friendlyError(message.error)}
+            {friendlyWhatsappError(message.error)}
           </p>
         ) : null}
       </div>

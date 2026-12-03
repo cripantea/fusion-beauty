@@ -650,6 +650,8 @@ model WhatsappMessage {
   error        String?
   /// Evita doppi invii automatici (es. "reminder:<appointmentId>").
   dedupeKey    String?
+  /// Messaggio automatico non partito già gestito a mano (sparisce dagli avvisi in Oggi).
+  handledAt    DateTime?
   readAt       DateTime?
   createdAt    DateTime              @default(now())
 

@@ -8,6 +8,91 @@ import { activeAutomationTriggers, getInactiveClients, getUpcomingBirthdays } fr
 import { actionableRequestsWhere } from "@/lib/booking-proposals";
 import { prisma } from "@/lib/prisma";
 import { romeDayRange } from "@/lib/rome-time";
+import { friendlyWhatsappError, whatsappMessageLabel } from "@/lib/whatsapp-errors";
+
+/** Messaggio automatico (conferma, promemoria…) che WhatsApp non ha consegnato: da mandare a mano. */
+export type FailedMessageDTO = {
+  id: string;
+  createdAt: Date;
+  label: string;
+  reason: string;
+  body: string;
+  phone: string;
+  client: { id: string; name: string } | null;
+};
+
+const FAILED_MESSAGES_DAYS = 7;
+
+async function getFailedMessages(tenantId: string): Promise<FailedMessageDTO[]> {
+  const since = new Date(Date.now() - FAILED_MESSAGES_DAYS * 24 * 60 * 60 * 1000);
+  const failed = await prisma.whatsappMessage.findMany({
+    where: {
+      tenantId,
+      direction: "OUTBOUND",
+      status: "FAILED",
+      handledAt: null,
+      createdAt: { gte: since },
+      // Solo i messaggi automatici: quelli scritti a mano l'errore lo vedono già nella chat,
+      // le campagne hanno il loro report.
+      dedupeKey: { not: null },
+      NOT: { dedupeKey: { startsWith: "campaign:" } },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 30,
+    select: {
+      id: true,
+      createdAt: true,
+      templateName: true,
+      error: true,
+      body: true,
+      phone: true,
+      client: { select: { id: true, firstName: true, lastName: true } },
+    },
+  });
+  if (failed.length === 0) return [];
+
+  // Se dopo il messaggio fallito alla cliente ne è arrivato un altro, il problema è superato.
+  const delivered = await prisma.whatsappMessage.findMany({
+    where: {
+      tenantId,
+      direction: "OUTBOUND",
+      status: { in: ["SENT", "DELIVERED", "READ"] },
+      phone: { in: [...new Set(failed.map((m) => m.phone))] },
+      createdAt: { gte: failed[failed.length - 1].createdAt },
+    },
+    select: { phone: true, createdAt: true },
+  });
+  const lastDelivered = new Map<string, Date>();
+  for (const m of delivered) {
+    const current = lastDelivered.get(m.phone);
+    if (!current || m.createdAt > current) lastDelivered.set(m.phone, m.createdAt);
+  }
+
+  return failed
+    .filter((m) => {
+      const after = lastDelivered.get(m.phone);
+      return !after || after <= m.createdAt;
+    })
+    .map((m) => ({
+      id: m.id,
+      createdAt: m.createdAt,
+      label: whatsappMessageLabel(m.templateName),
+      reason: friendlyWhatsappError(m.error),
+      body: m.body,
+      phone: m.phone,
+      client: m.client ? { id: m.client.id, name: `${m.client.firstName} ${m.client.lastName}`.trim() } : null,
+    }));
+}
+
+/** "Fatto": il messaggio non partito è stato gestito a mano, sparisce dagli avvisi. */
+export async function markFailedMessageHandled(messageId: string): Promise<{ success: boolean }> {
+  const { tenantId } = await getTenantContext();
+  const result = await prisma.whatsappMessage.updateMany({
+    where: { id: messageId, tenantId, status: "FAILED" },
+    data: { handledAt: new Date() },
+  });
+  return { success: result.count > 0 };
+}
 
 
 export type DashboardData = {
@@ -18,6 +103,7 @@ export type DashboardData = {
   newClientsToday: number;
   operatorsToday: number;
   totalClients: number;
+  failedMessages: FailedMessageDTO[];
   followUp: {
     inactive: number;
     birthdays: number;
@@ -44,6 +130,7 @@ export async function getDashboardData(): Promise<DashboardData> {
     tomorrowReminders,
     pendingRequests,
     automatic,
+    failedMessages,
   ] = await Promise.all([
     prisma.appointment.findMany({
       where: { tenantId, startTime: { gte: start, lte: end } },
@@ -67,6 +154,7 @@ export async function getDashboardData(): Promise<DashboardData> {
     }),
     prisma.appointment.count({ where: actionableRequestsWhere(tenantId) }),
     activeAutomationTriggers(tenantId),
+    getFailedMessages(tenantId),
   ]);
 
   const missingConsent = await findAppointmentsMissingConsent(tenantId, appointments);
@@ -91,6 +179,7 @@ export async function getDashboardData(): Promise<DashboardData> {
     newClientsToday,
     operatorsToday: operatorIds.size,
     totalClients,
+    failedMessages,
     followUp: {
       inactive: inactive.length,
       birthdays: birthdays.length,

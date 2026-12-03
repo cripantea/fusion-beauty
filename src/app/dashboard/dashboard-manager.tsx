@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { formatEuro, getInitials } from "@/lib/format";
 
 import { getDashboardData, type DashboardData } from "./actions";
+import { FailedMessagesPanel } from "./failed-messages-panel";
 
 const timeFormatter = new Intl.DateTimeFormat("it-IT", { timeZone: "Europe/Rome", hour: "2-digit", minute: "2-digit" });
 const dateFormatter = new Intl.DateTimeFormat("it-IT", { timeZone: "Europe/Rome",
@@ -122,6 +123,8 @@ export function DashboardManager({
           </>
         }
       />
+
+      <FailedMessagesPanel messages={data.failedMessages} />
 
       <div className="grid gap-4 md:grid-cols-3">
         <StatCard
