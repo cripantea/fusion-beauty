@@ -1,5 +1,6 @@
 "use server";
 
+import { revalidatePath } from "next/cache";
 import { after } from "next/server";
 
 import { getBaseUrl } from "@/lib/app-url";
@@ -349,4 +350,67 @@ export async function setGoogleReviewLeft(
   const updated = await prisma.client.updateMany({ where: { id: clientId, tenantId }, data: { googleReviewAt } });
   if (updated.count === 0) return { success: false, error: "Cliente non trovata." };
   return { success: true, googleReviewAt };
+}
+
+export type ClientDeletionSummary = {
+  appointments: number;
+  upcoming: number;
+  payments: number;
+  consents: number;
+};
+
+/** Cosa sparisce insieme alla cliente, da mostrare prima di confermare. */
+export async function getClientDeletionSummary(
+  clientId: string
+): Promise<{ success: true; summary: ClientDeletionSummary } | { success: false; error: string }> {
+  const { user, tenantId } = await getTenantContext();
+  if (user.role !== "ADMIN") return { success: false, error: "Solo il titolare può eliminare una cliente." };
+
+  const where = { clientId, tenantId };
+  const [appointments, upcoming, payments, consents] = await Promise.all([
+    prisma.appointment.count({ where }),
+    prisma.appointment.count({
+      where: { ...where, startTime: { gte: new Date() }, status: { in: ["BOOKED", "CONFIRMED"] } },
+    }),
+    prisma.payment.count({ where }),
+    prisma.consentRecord.count({ where }),
+  ]);
+  return { success: true, summary: { appointments, upcoming, payments, consents } };
+}
+
+/**
+ * Elimina la cliente e tutto ciò che è suo: appuntamenti, incassi, consensi
+ * (con i PDF e le firme salvati), questionari, percorsi, risposte ai form.
+ * Solo il titolare (ADMIN).
+ */
+export async function deleteClient(clientId: string): Promise<{ success: true } | { success: false; error: string }> {
+  const { user, tenantId } = await getTenantContext();
+  if (user.role !== "ADMIN") return { success: false, error: "Solo il titolare può eliminare una cliente." };
+
+  const client = await prisma.client.findFirst({ where: { id: clientId, tenantId }, select: { id: true } });
+  if (!client) return { success: false, error: "Cliente non trovata." };
+
+  const files = await prisma.consentRecord.findMany({
+    where: { clientId, tenantId },
+    select: { pdfKey: true, signatureKey: true },
+  });
+
+  const where = { clientId, tenantId };
+  await prisma.$transaction(async (tx) => {
+    // Questi bloccano l'eliminazione (onDelete: Restrict): vanno tolti prima.
+    await tx.consentRecord.deleteMany({ where });
+    await tx.payment.deleteMany({ where });
+    await tx.appointment.deleteMany({ where });
+    // Il resto (questionari, percorsi, form, automazioni, campagne, link di pagamento) va via a cascata.
+    await tx.client.delete({ where: { id: clientId } });
+  });
+
+  const keys = files.flatMap((f) => [f.pdfKey, f.signatureKey]).filter((k): k is string => Boolean(k));
+  after(async () => {
+    const { removeStorageFile } = await import("@/lib/storage");
+    await Promise.allSettled(keys.map((key) => removeStorageFile(key)));
+  });
+
+  revalidatePath("/dashboard/clients");
+  return { success: true };
 }

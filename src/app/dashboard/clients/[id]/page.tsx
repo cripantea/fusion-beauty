@@ -57,7 +57,7 @@ type ClientDetailPageProps = {
 
 export default async function ClientDetailPage({ params }: ClientDetailPageProps) {
   const { id } = await params;
-  const { tenantId } = await getTenantContext();
+  const { user, tenantId } = await getTenantContext();
 
   const client = await getClientById(id);
 
@@ -142,6 +142,7 @@ export default async function ClientDetailPage({ params }: ClientDetailPageProps
         estimated={!paymentsEnabled}
         whatsappConnected={await hasActiveWhatsapp(tenantId)}
         onlinePayments={onlinePayments}
+        canDelete={user.role === "ADMIN"}
       />
 
       <div className="grid gap-6 md:grid-cols-2">

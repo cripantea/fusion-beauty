@@ -1,6 +1,6 @@
 "use client";
 
-import { Cake, Link2, MapPin, MessageCircle, Pencil, Phone } from "lucide-react";
+import { Cake, Link2, MapPin, MessageCircle, Pencil, Phone, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -8,6 +8,7 @@ import { useState } from "react";
 import { Pill } from "@/components/boutique";
 import { Button } from "@/components/ui/button";
 import { ClientFormDialog } from "@/app/dashboard/clients/client-form-dialog";
+import { DeleteClientDialog } from "./delete-client-dialog";
 import { PaymentLinkDialog, type PaymentLinkTarget } from "@/app/dashboard/payment-links/payment-link-dialog";
 import type { ClientDTO } from "@/app/dashboard/clients/actions";
 import { formatEuro, getInitials, whatsappUrl } from "@/lib/format";
@@ -22,12 +23,15 @@ type ClientDetailHeaderProps = {
   whatsappConnected?: boolean;
   /** Stripe collegato: link di pagamento online. */
   onlinePayments?: boolean;
+  /** Solo il titolare può eliminare la cliente. */
+  canDelete?: boolean;
 };
 
 const birthdayFormatter = new Intl.DateTimeFormat("it-IT", { timeZone: "Europe/Rome", day: "numeric", month: "long" });
 
-export function ClientDetailHeader({ client, visits, totalSpent, estimated = false, whatsappConnected = false, onlinePayments = false }: ClientDetailHeaderProps) {
+export function ClientDetailHeader({ client, visits, totalSpent, estimated = false, whatsappConnected = false, onlinePayments = false, canDelete = false }: ClientDetailHeaderProps) {
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [linkTarget, setLinkTarget] = useState<PaymentLinkTarget | null>(null);
   const router = useRouter();
 
@@ -115,6 +119,18 @@ export function ClientDetailHeader({ client, visits, totalSpent, estimated = fal
             <Pencil className="size-3.5" />
             Modifica
           </Button>
+          {canDelete ? (
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="Elimina cliente"
+              title="Elimina cliente"
+              className="size-9 rounded-xl border-white/25 bg-transparent text-white hover:bg-red-500/20 hover:text-white"
+              onClick={() => setDeleteOpen(true)}
+            >
+              <Trash2 className="size-4" />
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -135,6 +151,15 @@ export function ClientDetailHeader({ client, visits, totalSpent, estimated = fal
         client={client}
         onSuccess={() => router.refresh()}
       />
+
+      {canDelete ? (
+        <DeleteClientDialog
+          open={deleteOpen}
+          onOpenChange={setDeleteOpen}
+          clientId={client.id}
+          clientName={`${client.firstName} ${client.lastName}`.trim()}
+        />
+      ) : null}
 
       <PaymentLinkDialog target={linkTarget} onClose={() => setLinkTarget(null)} />
     </section>
