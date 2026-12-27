@@ -42,6 +42,8 @@ yarn-error.log*
 next-env.d.ts
 
 /src/generated/prisma
+# catalogo dell'assistente AI: si rigenera a ogni build
+/src/generated/assistant
 
 # local file storage (signatures, consent PDFs)
 /data

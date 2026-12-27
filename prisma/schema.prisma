@@ -186,6 +186,8 @@ model Tenant {
   whatsappHistoryChunks  WhatsappHistoryChunk[]
   dataImports            DataImport[]
   bookingProposals       BookingProposal[]
+  assistantSettings      AssistantSettings?
+  assistantNumbers       AssistantNumber[]
 
   @@map("tenants")
 }
@@ -256,6 +258,7 @@ model User {
   staffBlocks       StaffBlock[]
   // Trattamenti che l'operatrice NON esegue (di default li fa tutti).
   excludedServices  Service[]        @relation("OperatorExcludedServices")
+  assistantNumbers  AssistantNumber[]
 
   @@index([tenantId])
   @@map("users")
@@ -885,4 +888,46 @@ model StaffBlock {
   @@index([tenantId, startTime])
   @@index([userId, startTime])
   @@map("staff_blocks")
+}
+
+/// Assistente AI: cosa fa su WhatsApp per questo centro. Senza riga è spento.
+model AssistantSettings {
+  tenantId          String   @id
+  /// Risponde su WhatsApp ai numeri autorizzati e dove lo chiama un'automazione.
+  whatsappEnabled   Boolean  @default(false)
+  /// Risponde anche a chi scrive e non è ancora cliente.
+  answerNewContacts Boolean  @default(false)
+  updatedAt         DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("assistant_settings")
+}
+
+/// Numeri da cui una persona dello staff può usare l'assistente, con i suoi permessi.
+model AssistantNumber {
+  id        String   @id @default(cuid())
+  tenantId  String
+  userId    String
+  /// Formato internazionale senza "+", come in WhatsappMessage.
+  phone     String
+  createdAt DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, phone])
+  @@index([userId])
+  @@map("assistant_numbers")
+}
+
+/// Operazioni confermate in chat: la chiave evita di eseguirne una due volte.
+model AssistantExecution {
+  key       String   @id
+  tenantId  String
+  /// null = avviata, esito non ancora noto.
+  result    Json?
+  createdAt DateTime @default(now())
+
+  @@map("assistant_executions")
 }

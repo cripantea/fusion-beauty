@@ -3,6 +3,7 @@ import "server-only";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 
+import { assistantUserId } from "@/lib/assistant-kit/context";
 import { prisma } from "@/lib/prisma";
 import { SESSION_COOKIE_NAME, verifySessionToken, type SessionRole } from "@/lib/auth/session";
 
@@ -21,9 +22,17 @@ export type AuthenticatedUser = {
  * Redirects to /login when there is no valid session.
  */
 export async function getAuthContext(): Promise<{ user: AuthenticatedUser }> {
-  const store = await cookies();
-  const token = store.get(SESSION_COOKIE_NAME)?.value;
-  const payload = token ? await verifySessionToken(token) : null;
+  // Richiesta dell'assistente AI: chi scrive è già stato riconosciuto (api/assistant),
+  // e tutti i controlli qui sotto valgono anche per lui.
+  const assistantUser = assistantUserId();
+  let payload: { sub: string; iat?: number } | null;
+  if (assistantUser) {
+    payload = { sub: assistantUser, iat: Math.floor(Date.now() / 1000) };
+  } else {
+    const store = await cookies();
+    const token = store.get(SESSION_COOKIE_NAME)?.value;
+    payload = token ? await verifySessionToken(token) : null;
+  }
 
   if (!payload) {
     redirect("/login");

@@ -4,6 +4,7 @@ import { redis } from "@/lib/redis";
 import { processWaitingRuns, runAutomationScans } from "@/lib/automation-engine";
 import { autoCompletePastAppointments } from "@/lib/payments-mode";
 import { runDueCampaigns } from "@/lib/campaign-runner";
+import { ASSISTANT_QUEUE, assistantEnabled, processAssistantJob, type AssistantJob } from "@/lib/assistant";
 import { EXAMPLE_QUEUE_NAME, type ExampleJobData } from "@/queues/example.queue";
 
 const worker = new Worker<ExampleJobData>(
@@ -55,9 +56,17 @@ void scheduleQueue.removeJobScheduler("whatsapp-every-15-min");
 void scheduleQueue.upsertJobScheduler("automations-every-minute", { every: 60 * 1000 }, { name: "tick" });
 void scheduleQueue.upsertJobScheduler("automations-scan-15-min", { every: 15 * 60 * 1000 }, { name: "scan" });
 
+// Assistente AI: esiste solo con ASSISTANT_ENABLED. Un turno può durare vari secondi,
+// quindi più conversazioni insieme; l'ordine dentro ognuna lo tiene il servizio.
+const assistantWorker = assistantEnabled()
+  ? new Worker<AssistantJob>(ASSISTANT_QUEUE, async (job) => processAssistantJob(job.data), { connection: redis, concurrency: 5 })
+  : null;
+assistantWorker?.on("completed", (job, result) => console.log(`[assistente] ${job.id?.slice(0, 8)}: ${result}`));
+assistantWorker?.on("failed", (job, err) => console.error(`[assistente] ${job?.id?.slice(0, 8)} non riuscito (${job?.attemptsMade}):`, err.message));
+
 async function shutdown() {
   console.log("[worker] shutting down...");
-  await Promise.all([worker.close(), scheduleWorker.close(), scheduleQueue.close()]);
+  await Promise.all([worker.close(), scheduleWorker.close(), scheduleQueue.close(), assistantWorker?.close()]);
   process.exit(0);
 }
 

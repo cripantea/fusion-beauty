@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUp,
   CheckCircle2,
+  Bot,
   Clock,
   GitBranch,
   History,
@@ -76,6 +77,7 @@ const STEP_ICONS: Record<StepType, typeof MessageCircle> = {
   CONDITION: GitBranch,
   ADD_NOTE: StickyNote,
   ADD_INTEREST: Tag,
+  ASSISTANT: Bot,
 };
 
 const RUN_STATUS: Record<AutomationRunStatus, { label: string; tone: "mint" | "amber" | "wine" | "slate" }> = {
@@ -92,6 +94,8 @@ type BuilderContext = {
   trigger: AutomationTrigger;
   presetKey: string | null;
   onCreateTemplate: (stepId: string) => void;
+  /** Assistente AI attivo per il centro. */
+  assistantReady: boolean;
 };
 
 const Ctx = createContext<BuilderContext | null>(null);
@@ -114,6 +118,7 @@ export function AutomationBuilder({
   services,
   runs,
   whatsappReady,
+  assistantReady,
 }: {
   id: string;
   status: AutomationStatus;
@@ -123,6 +128,7 @@ export function AutomationBuilder({
   services: { id: string; name: string }[];
   runs: RunDTO[];
   whatsappReady: boolean;
+  assistantReady: boolean;
 }) {
   const router = useRouter();
   const [form, setForm] = useState<AutomationInput>(initial);
@@ -205,6 +211,7 @@ export function AutomationBuilder({
         templates,
         templatesLoaded: templatesLoaded || !whatsappReady,
         trigger: form.trigger,
+        assistantReady,
         presetKey,
         onCreateTemplate: (stepId) => {
           const text = suggestedTextFor(presetKey, stepId) ?? "Ciao {{nome}}, ";
@@ -478,6 +485,7 @@ const ADDABLE: StepType[] = ["SEND_TEMPLATE", "WAIT", "CONDITION", "SEND_TEXT", 
 
 function AddStep({ onAdd, label = "Aggiungi passo" }: { onAdd: (type: StepType) => void; label?: string }) {
   const [open, setOpen] = useState(false);
+  const builder = useBuilder();
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger render={<Button type="button" variant="outline" size="sm" className="border-dashed" />}>
@@ -485,7 +493,7 @@ function AddStep({ onAdd, label = "Aggiungi passo" }: { onAdd: (type: StepType) 
         {label}
       </PopoverTrigger>
       <PopoverContent align="start" className="w-72 p-1">
-        {ADDABLE.map((type) => {
+        {(builder.assistantReady ? [...ADDABLE, "ASSISTANT" as const] : ADDABLE).map((type) => {
           const Icon = STEP_ICONS[type];
           return (
             <button
@@ -648,6 +656,16 @@ function StepBody({ step, onChange }: { step: AutomationStep; onChange: (step: A
       );
     case "ADD_NOTE":
       return <Textarea rows={2} value={step.text} onChange={(e) => onChange({ ...step, text: e.target.value })} placeholder="Es. Ha ricevuto lo sconto compleanno" />;
+    case "ASSISTANT":
+      return (
+        <p className="text-sm text-muted-foreground">
+          Risponde al messaggio appena arrivato usando ciò che hai acceso “Per le clienti” in{" "}
+          <Link href="/dashboard/assistant" className="underline">
+            Assistente AI
+          </Link>
+          . Tace per due ore se risponde una persona del centro.
+        </p>
+      );
     case "ADD_INTEREST":
       return <Input value={step.interest} onChange={(e) => onChange({ ...step, interest: e.target.value })} placeholder="Es. Laser" />;
     case "CONDITION": {

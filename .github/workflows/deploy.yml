@@ -36,6 +36,9 @@ jobs:
       - name: Generate Prisma Client
         run: pnpm exec prisma generate
 
+      - name: Generate assistant catalog
+        run: pnpm assistant:scan
+
       - name: Generate Next.js route types
         run: pnpm exec next typegen
 
@@ -60,12 +63,17 @@ jobs:
           FUSION_WA_API_KEY: ${{ secrets.FUSION_WA_API_KEY }}
           FUSION_WA_API_SECRET: ${{ secrets.FUSION_WA_API_SECRET }}
           FUSION_WA_WEBHOOK_TOKEN: ${{ secrets.FUSION_WA_WEBHOOK_TOKEN }}
+          # Assistente AI: variabile assente = resta com'è nel .env (spento)
+          ASSISTANT_ENABLED: ${{ vars.ASSISTANT_ENABLED }}
+          ASSISTANT_URL: ${{ vars.ASSISTANT_URL }}
+          ASSISTANT_ONLY_PHONES: ${{ secrets.ASSISTANT_ONLY_PHONES }}
+          ASSISTANT_SECRET: ${{ secrets.ASSISTANT_SECRET }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           port: ${{ secrets.SERVER_PORT }}
-          envs: DEPLOY_PATH,FUSION_WA_API_KEY,FUSION_WA_API_SECRET,FUSION_WA_WEBHOOK_TOKEN
+          envs: DEPLOY_PATH,FUSION_WA_API_KEY,FUSION_WA_API_SECRET,FUSION_WA_WEBHOOK_TOKEN,ASSISTANT_ENABLED,ASSISTANT_URL,ASSISTANT_ONLY_PHONES,ASSISTANT_SECRET
           timeout: 60s
           command_timeout: 25m
           script: |
@@ -95,6 +103,10 @@ jobs:
             set_env FUSION_WA_API_KEY "${FUSION_WA_API_KEY:-}"
             set_env FUSION_WA_API_SECRET "${FUSION_WA_API_SECRET:-}"
             set_env FUSION_WA_WEBHOOK_TOKEN "${FUSION_WA_WEBHOOK_TOKEN:-}"
+            set_env ASSISTANT_ENABLED "${ASSISTANT_ENABLED:-}"
+            set_env ASSISTANT_URL "${ASSISTANT_URL:-}"
+            set_env ASSISTANT_ONLY_PHONES "${ASSISTANT_ONLY_PHONES:-}"
+            set_env ASSISTANT_SECRET "${ASSISTANT_SECRET:-}"
 
             echo "==> Build immagini Docker"
             docker compose -f docker-compose.prod.yml build

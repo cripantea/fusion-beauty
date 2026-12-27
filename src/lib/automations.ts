@@ -40,6 +40,8 @@ const waitStep = z.object({
 });
 
 const addNoteStep = z.object({ id, type: z.literal("ADD_NOTE"), text: z.string().max(1000).default("") });
+/** Passa il messaggio ricevuto all'assistente AI, che risponde o tace (solo con "Messaggio WhatsApp ricevuto"). */
+const assistantStep = z.object({ id, type: z.literal("ASSISTANT") });
 const addInterestStep = z.object({ id, type: z.literal("ADD_INTEREST"), interest: z.string().trim().max(60).default("") });
 
 export const CONDITION_FIELDS = [
@@ -78,6 +80,7 @@ export type AutomationStep =
   | z.infer<typeof waitStep>
   | z.infer<typeof addNoteStep>
   | z.infer<typeof addInterestStep>
+  | z.infer<typeof assistantStep>
   | { id: string; type: "CONDITION"; condition: Condition; then: AutomationStep[]; else: AutomationStep[] };
 
 export const stepSchema: z.ZodType<AutomationStep> = z.lazy(() =>
@@ -87,6 +90,7 @@ export const stepSchema: z.ZodType<AutomationStep> = z.lazy(() =>
     waitStep,
     addNoteStep,
     addInterestStep,
+    assistantStep,
     z.object({
       id,
       type: z.literal("CONDITION"),
@@ -105,6 +109,7 @@ export const STEP_LABELS: Record<StepType, { title: string; description: string 
   WAIT: { title: "Aspetta", description: "Minuti, ore o giorni prima del passo successivo." },
   CONDITION: { title: "Se… allora / altrimenti", description: "Due strade diverse in base alla cliente." },
   ADD_NOTE: { title: "Aggiungi una nota alla scheda", description: "Resta nella scheda cliente, con la data." },
+  ASSISTANT: { title: "Assistente AI", description: "Legge il messaggio appena arrivato e risponde su WhatsApp." },
   ADD_INTEREST: { title: "Aggiungi un interesse", description: "Per ritrovarla nelle campagne (es. Laser)." },
 };
 
@@ -256,6 +261,10 @@ export function automationProblem(input: AutomationInput): string | null {
       if (!step.message.trim()) problem = "Scrivi il testo del messaggio.";
     }
     if (step.type === "ADD_NOTE" && !step.text.trim()) problem = "Scrivi il testo della nota.";
+    if (step.type === "ASSISTANT") {
+      sends++;
+      if (input.trigger !== "WHATSAPP_RECEIVED") problem = "L'Assistente AI funziona solo con l'evento “Messaggio WhatsApp ricevuto”.";
+    }
     if (step.type === "ADD_INTEREST" && !step.interest) problem = "Scrivi l'interesse da aggiungere.";
     if (step.type === "CONDITION" && (step.condition.field === "VISITS_AT_LEAST" || step.condition.field === "HAS_INTEREST") && !step.condition.value) {
       problem = "Completa la condizione (numero di visite o interesse).";
@@ -287,6 +296,8 @@ export function newStep(type: StepType): AutomationStep {
       return { id: stepId, type, text: "" };
     case "ADD_INTEREST":
       return { id: stepId, type, interest: "" };
+    case "ASSISTANT":
+      return { id: stepId, type };
     case "CONDITION":
       return { id: stepId, type, condition: { field: "HAS_FUTURE_APPOINTMENT" }, then: [], else: [] };
   }

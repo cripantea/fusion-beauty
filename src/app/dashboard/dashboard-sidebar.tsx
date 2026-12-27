@@ -2,6 +2,7 @@
 
 import {
   BarChart3,
+  Bot,
   Calendar,
   ChevronDown,
   CreditCard,
@@ -66,6 +67,7 @@ const ADMIN_MORE_ITEMS: NavItem[] = [
 
 // Configurazione del centro: solo per l'amministratrice.
 const ADMIN_SETTINGS_ITEMS: NavItem[] = [
+  { href: "/dashboard/assistant", label: "Assistente AI", icon: Bot },
   { href: "/dashboard/automations", label: "Automazioni", icon: Zap },
   { href: "/dashboard/whatsapp", label: "WhatsApp", icon: Smartphone },
   { href: "/dashboard/widget", label: "Prenotazione online", icon: Wand2 },
@@ -116,6 +118,8 @@ type DashboardSidebarProps = {
   onlinePayments: boolean;
   /** Consensi informati attivi per il centro: spenti, niente "Modelli consenso". */
   consentsEnabled: boolean;
+  /** Assistente AI attivo per il centro (ASSISTANT_ENABLED). */
+  assistantEnabled: boolean;
 };
 
 export function DashboardSidebar({
@@ -126,6 +130,7 @@ export function DashboardSidebar({
   paymentsEnabled,
   onlinePayments,
   consentsEnabled,
+  assistantEnabled,
 }: DashboardSidebarProps) {
   const pathname = usePathname();
 
@@ -152,7 +157,9 @@ export function DashboardSidebar({
       ]
     : [];
   const settingsItems: NavItem[] =
-    hasTenant && isAdmin ? ADMIN_SETTINGS_ITEMS.filter((item) => consentsEnabled || item.href !== "/dashboard/consents") : [];
+    hasTenant && isAdmin ? ADMIN_SETTINGS_ITEMS.filter(
+          (item) => (consentsEnabled || item.href !== "/dashboard/consents") && (assistantEnabled || item.href !== "/dashboard/assistant")
+        ) : [];
 
   // Aperte o chiuse restano come le lascia l'operatrice, su tutte le pagine (anche dopo un ricaricamento).
   // Finché non le tocca, si apre da sola la sezione della pagina in cui si trova.

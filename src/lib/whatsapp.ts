@@ -1,3 +1,4 @@
+import { assistantEnabled, pauseAssistant, routeToAssistant } from "@/lib/assistant";
 import { findClientIdByPhone } from "@/lib/client-phone";
 import { appointmentOperatorNames, appointmentServiceNames } from "@/lib/appointment-services";
 import { normalizePhoneForWhatsapp } from "@/lib/format";
@@ -40,7 +41,7 @@ export async function hasActiveWhatsapp(tenantId: string) {
 export type SendOutcome = { ok: true; messageId: string } | { ok: false; error: string; messageId?: string };
 
 /** Testo libero: Meta lo consegna solo se la cliente ha scritto nelle ultime 24 ore. */
-export async function sendWhatsappText(tenantId: string, input: { phone: string; body: string; clientId?: string | null }): Promise<SendOutcome> {
+export async function sendWhatsappText(tenantId: string, input: { phone: string; body: string; clientId?: string | null; dedupeKey?: string }): Promise<SendOutcome> {
   if (!(await hasActiveWhatsapp(tenantId))) return { ok: false, error: "WhatsApp non è collegato." };
   const phone = normalizePhoneForWhatsapp(input.phone);
   const result = await sendText(tenantId, phone, input.body);
@@ -54,6 +55,7 @@ export async function sendWhatsappText(tenantId: string, input: { phone: string;
       body: input.body,
       wamid: result.ok ? result.wamid : null,
       error: result.ok ? null : result.error,
+      dedupeKey: input.dedupeKey ?? null,
     },
   });
   return result.ok ? { ok: true, messageId: message.id } : { ok: false, error: result.error };
@@ -203,13 +205,19 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
         const quoted = (message.context as { id?: string } | undefined)?.id;
         const { handleProposalReply, latestPendingProposalWamid } = await import("@/lib/booking-proposals");
         const target = quoted ?? (clientId ? await latestPendingProposalWamid(tenantId, clientId) : null);
-        if (target) await handleProposalReply(tenantId, target, body, Boolean(quoted));
+        const answered = target ? await handleProposalReply(tenantId, target, body, Boolean(quoted)) : false;
 
-        if (clientId) {
+        // Assistente AI (ASSISTANT_ENABLED): numeri dello staff e nuovi contatti.
+        let fromStaff = false;
+        if (assistantEnabled() && !answered) {
+          fromStaff = await routeToAssistant(tenantId, { phone, wamid: message.id, type: message.type, clientId });
+        }
+
+        if (clientId && !fromStaff) {
           // Import dinamico: il motore delle automazioni importa a sua volta questo file.
           const { stopRunsOnReply, triggerAutomations } = await import("@/lib/automation-engine");
           await stopRunsOnReply(tenantId, clientId);
-          await triggerAutomations(tenantId, "WHATSAPP_RECEIVED", { clientId, triggerKey: `message:${message.id}`, filter: { message: body } });
+          await triggerAutomations(tenantId, "WHATSAPP_RECEIVED", { clientId, triggerKey: `message:${message.id}`, filter: { message: body }, ...(answered ? { context: { answered: true } } : {}) });
         }
       }
 
@@ -232,7 +240,9 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
             wamid: echo.id,
             createdAt: echo.timestamp ? new Date(Number(echo.timestamp) * 1000) : new Date(),
           },
-        });        // Ha risposto dal telefono: la chat è letta anche qui.
+        });
+        if (assistantEnabled()) await pauseAssistant(tenantId, phone);
+        // Ha risposto dal telefono: la chat è letta anche qui.
         await prisma.whatsappMessage.updateMany({ where: { tenantId, phone, direction: "INBOUND", readAt: null }, data: { readAt: new Date() } });
       }
 

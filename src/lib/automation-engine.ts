@@ -35,7 +35,7 @@ const TIME_ZONE = "Europe/Rome";
 const QUIET_START = 9;
 const QUIET_END = 20;
 
-type RunContext = { vars?: TemplateVars; appointmentId?: string };
+type RunContext = { vars?: TemplateVars; appointmentId?: string; /** Il messaggio ha già ricevuto una risposta (proposta di orario). */ answered?: boolean };
 type LogEntry = { at: string; step: string; ok: boolean; message: string };
 
 export type TriggerResult = { started: number; sent: boolean };
@@ -291,6 +291,21 @@ async function advanceRun(runId: string): Promise<{ sent: boolean }> {
         await prisma.client.update({ where: { id: client.id }, data: { interests: [...current.interests, step.interest] } });
       }
       note("Interesse", true, `“${step.interest}” in scheda.`);
+    } else if (step.type === "ASSISTANT") {
+      const { enqueueAssistant, assistantEnabledFor } = await import("@/lib/assistant");
+      const wamid = run.triggerKey.startsWith("message:") ? run.triggerKey.slice("message:".length) : null;
+      if (!(await assistantEnabledFor(run.tenantId))) note("Assistente AI", false, "L'assistente non è attivo.");
+      else if (!wamid) note("Assistente AI", false, "Funziona solo quando arriva un messaggio WhatsApp.");
+      else if (context.answered) note("Assistente AI", true, "Il messaggio rispondeva a una proposta di orario: già gestito.");
+      else {
+        try {
+          await enqueueAssistant({ tenantId: run.tenantId, wamid });
+          note("Assistente AI", true, "Messaggio passato all'assistente.");
+        } catch (err) {
+          console.error("[automazioni] assistente non raggiungibile:", err);
+          note("Assistente AI", false, "Messaggio non passato all'assistente.");
+        }
+      }
     } else if (step.type === "CONDITION") {
       const yes = await evaluate(step.condition, run.tenantId, client.id, run.createdAt);
       note("Condizione", true, yes ? "Sì" : "No");

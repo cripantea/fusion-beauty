@@ -1,4 +1,5 @@
 import { PageTransition } from "@/components/ui/page-transition";
+import { assistantEnabled } from "@/lib/assistant";
 import { getAuthContext } from "@/lib/auth-context";
 import { FusionSupport } from "@/lib/fusion-kit";
 import { actionableRequestsWhere } from "@/lib/booking-proposals";
@@ -12,7 +13,7 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
 
   const [tenant, pendingRequests, unreadMessages, stripe] = user.tenantId
     ? await Promise.all([
-        prisma.tenant.findUnique({ where: { id: user.tenantId }, select: { name: true, paymentsEnabled: true, consentsEnabled: true } }),
+        prisma.tenant.findUnique({ where: { id: user.tenantId }, select: { name: true, slug: true, paymentsEnabled: true, consentsEnabled: true } }),
         prisma.appointment.count({ where: actionableRequestsWhere(user.tenantId) }),
         prisma.whatsappMessage.count({
           where: { tenantId: user.tenantId, direction: "INBOUND", readAt: null },
@@ -33,6 +34,7 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
         paymentsEnabled={tenant?.paymentsEnabled ?? false}
         onlinePayments={stripe > 0}
         consentsEnabled={tenant?.consentsEnabled ?? true}
+        assistantEnabled={Boolean(tenant && assistantEnabled(tenant.slug))}
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <DashboardTopbar

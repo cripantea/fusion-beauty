@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 
+import { assistantEnabledFor } from "@/lib/assistant";
 import { requireTenantAdmin } from "@/lib/auth-context";
 import { parseStoredSteps, parseStoredTriggerConfig } from "@/lib/automations";
 import { isFusionWaConfigured } from "@/lib/fusion-wa";
@@ -54,6 +55,7 @@ export default async function AutomationPage({ params }: PageProps<"/dashboard/a
       services={services}
       runs={runDTOs}
       whatsappReady={isFusionWaConfigured() && connection !== null}
+      assistantReady={await assistantEnabledFor(tenantId)}
     />
   );
 }

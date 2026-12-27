@@ -1,5 +1,8 @@
 "use server";
 
+import { after } from "next/server";
+
+import { assistantEnabled, pauseAssistant } from "@/lib/assistant";
 import { extraServicesSelect } from "@/lib/appointment-services";
 import { getTenantContext } from "@/lib/auth-context";
 import { normalizePhoneForWhatsapp } from "@/lib/format";
@@ -123,6 +126,7 @@ export async function sendReply(phone: string, body: string): Promise<{ success:
   if (!text) return { success: false, error: "Scrivi un messaggio." };
   if (text.length > 4000) return { success: false, error: "Messaggio troppo lungo." };
   const result = await sendWhatsappText(tenantId, { phone, body: text });
+  if (assistantEnabled()) after(() => pauseAssistant(tenantId, normalizePhoneForWhatsapp(phone)));
   return result.ok ? { success: true } : { success: false, error: result.error };
 }
 
