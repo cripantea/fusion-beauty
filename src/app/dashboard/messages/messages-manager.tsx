@@ -3,7 +3,7 @@
 import { AlertCircle, Check, CheckCheck, Clock, FileText, MessageCircle, Phone, Plus, Search, Send } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, useTransition } from "react";
 import { toast } from "sonner";
 
 import { Avatar } from "@/components/boutique";
@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
+import { canPlayOggOpus, fetchVoiceAsWav } from "@/lib/voice-playback";
 import { friendlyWhatsappError } from "@/lib/whatsapp-errors";
 
 import {
@@ -340,7 +341,7 @@ function MediaPreview({ media }: { media: NonNullable<MessageDTO["media"]> }) {
     return <p className="text-xs text-zinc-500">File non più disponibile (WhatsApp lo tiene circa 30 giorni).</p>;
   }
   if (media.kind === "audio") {
-    return <audio controls preload="none" src={media.url} onError={() => setFailed(true)} className="my-1 h-10 w-64 max-w-full" />;
+    return <VoicePlayer url={media.url} onFailed={() => setFailed(true)} />;
   }
   if (media.kind === "image") {
     return (
@@ -357,6 +358,57 @@ function MediaPreview({ media }: { media: NonNullable<MessageDTO["media"]> }) {
     <a href={media.url} target="_blank" rel="noopener noreferrer" className="my-1 block text-sm font-medium text-sky-700 underline">
       Apri il file
     </a>
+  );
+}
+
+const noopSubscribe = () => () => {};
+
+/**
+ * Vocale WhatsApp. Dove il browser non legge il formato dei vocali (Safari su iPhone,
+ * iPad e alcuni Mac) si converte al primo tocco e poi si ascolta normalmente.
+ */
+function VoicePlayer({ url, onFailed }: { url: string; onFailed: () => void }) {
+  const canPlay = useSyncExternalStore(noopSubscribe, canPlayOggOpus, () => true);
+  const [nativeFailed, setNativeFailed] = useState(false);
+  const native = canPlay && !nativeFailed;
+  const [wavUrl, setWavUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const audioRef = useRef<HTMLAudioElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (wavUrl) URL.revokeObjectURL(wavUrl);
+    };
+  }, [wavUrl]);
+
+  useEffect(() => {
+    if (wavUrl) audioRef.current?.play().catch(() => {});
+  }, [wavUrl]);
+
+  const className = "my-1 h-10 w-64 max-w-full";
+  // Se il browser dice di leggere il formato ma poi non ci riesce, si passa alla conversione.
+  if (native) return <audio controls preload="none" src={url} onError={() => setNativeFailed(true)} className={className} />;
+  if (wavUrl) return <audio ref={audioRef} controls src={wavUrl} className={className} />;
+
+  return (
+    <button
+      type="button"
+      disabled={loading}
+      onClick={async () => {
+        setLoading(true);
+        try {
+          setWavUrl(URL.createObjectURL(await fetchVoiceAsWav(url)));
+        } catch {
+          onFailed();
+        } finally {
+          setLoading(false);
+        }
+      }}
+      className="my-1 flex h-10 w-64 max-w-full items-center gap-2 rounded-full bg-zinc-100 px-4 text-sm font-medium text-zinc-700 disabled:opacity-60"
+    >
+      <span aria-hidden>{loading ? "⏳" : "▶︎"}</span>
+      {loading ? "Preparo il vocale…" : "Ascolta il vocale"}
+    </button>
   );
 }
 
