@@ -180,13 +180,32 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
       const tenantId = connection.tenantId;
 
       for (const message of value.messages ?? []) {
-        if (!message.from || !message.id || message.type === "reaction") continue;
+        if (!message.from || !message.id) continue;
+        // Reazione della cliente (👍, ❤️…): va sotto la bolla a cui ha reagito; emoji vuota = tolta.
+        if (message.type === "reaction") {
+          const reaction = message.reaction as { message_id?: string; emoji?: string } | undefined;
+          if (reaction?.message_id) {
+            await prisma.whatsappMessage.updateMany({
+              where: { tenantId, wamid: reaction.message_id },
+              data: { reaction: reaction.emoji || null },
+            });
+          }
+          continue;
+        }
         const phone = normalizePhoneForWhatsapp(message.from);
         const createdAt = message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date();
         const clientId = await findClientIdByPhone(tenantId, phone);
         const known = await prisma.whatsappMessage.findUnique({ where: { wamid: message.id }, select: { id: true } });
         if (known) continue; // consegna doppia del webhook
         const body = inboundMessageText(message);
+        const profileName = value.contacts?.find((c) => c.wa_id === message.from)?.profile?.name?.trim();
+        if (profileName) {
+          await prisma.whatsappChat.upsert({
+            where: { tenantId_phone: { tenantId, phone } },
+            create: { tenantId, phone, profileName },
+            update: { profileName },
+          });
+        }
         await prisma.whatsappMessage.create({
           data: {
             tenantId,
@@ -197,9 +216,12 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
             body,
             ...messageMedia(message),
             wamid: message.id,
+            replyToWamid: (message.context as { id?: string } | undefined)?.id ?? null,
             createdAt,
           },
         });
+        // Come su WhatsApp: un messaggio nuovo riporta la chat fuori dalle archiviate.
+        await prisma.whatsappChat.updateMany({ where: { tenantId, phone, archivedAt: { not: null } }, data: { archivedAt: null } });
         // Risposta a una proposta di orario: col pulsante (cita il messaggio) o
         // scrivendo "sì / va bene" all'ultima proposta in attesa.
         const quoted = (message.context as { id?: string } | undefined)?.id;
@@ -238,6 +260,7 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
             body: inboundMessageText(echo),
             ...messageMedia(echo),
             wamid: echo.id,
+            replyToWamid: (echo.context as { id?: string } | undefined)?.id ?? null,
             createdAt: echo.timestamp ? new Date(Number(echo.timestamp) * 1000) : new Date(),
           },
         });

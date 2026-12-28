@@ -3,8 +3,9 @@
 import { after } from "next/server";
 
 import { assistantEnabled, pauseAssistant } from "@/lib/assistant";
-import { extraServicesSelect } from "@/lib/appointment-services";
+import { appointmentServiceNames, extraServicesSelect } from "@/lib/appointment-services";
 import { getTenantContext } from "@/lib/auth-context";
+import { findClientIdByPhone } from "@/lib/client-phone";
 import { normalizePhoneForWhatsapp } from "@/lib/format";
 import { isFusionWaConfigured, listTemplates } from "@/lib/fusion-wa";
 import { parseStoredSteps, walkSteps } from "@/lib/automations";
@@ -14,14 +15,26 @@ import { renderVariables, TEMPLATE_VARIABLES } from "@/lib/whatsapp-shared";
 
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 
+export type MediaKind = "image" | "audio" | "video" | "file";
+
 export type ConversationDTO = {
   phone: string;
   clientId: string | null;
+  /** Nome in rubrica (cliente), altrimenti il numero. */
   name: string;
+  /** Nome del profilo WhatsApp, per i numeri non in rubrica ("~Giulia"). */
+  profileName: string | null;
   lastMessage: string;
   lastAt: string;
   lastDirection: "INBOUND" | "OUTBOUND";
+  lastStatus: "RECEIVED" | "SENT" | "DELIVERED" | "READ" | "FAILED";
+  lastMedia: MediaKind | null;
+  lastAutomatic: boolean;
   unread: number;
+  pinned: boolean;
+  archived: boolean;
+  /** "Segna come da leggere": pallino verde senza numero. */
+  markedUnread: boolean;
 };
 
 export type MessageDTO = {
@@ -33,7 +46,11 @@ export type MessageDTO = {
   /** Partito da solo (conferma, promemoria…), non scritto da qualcuno del centro. */
   automatic: boolean;
   /** Foto, vocale o file: indirizzo per aprirlo (passa da Fusion WA). */
-  media: { kind: "image" | "audio" | "video" | "file"; url: string } | null;
+  media: { kind: MediaKind; url: string; mime: string | null } | null;
+  /** Messaggio citato con "Rispondi" (se è in questa chat). */
+  replyTo: { id: string; direction: "INBOUND" | "OUTBOUND"; body: string; media: MediaKind | null } | null;
+  /** Reazione della cliente (emoji). */
+  reaction: string | null;
   error: string | null;
   createdAt: string;
 };
@@ -42,13 +59,29 @@ export type ThreadDTO = {
   messages: MessageDTO[];
   /** Testo libero consentito: la cliente ha scritto nelle ultime 24 ore. */
   windowOpen: boolean;
+  /** Fino a quando si può scrivere liberamente (ISO), se la finestra è aperta. */
+  windowEndsAt: string | null;
+  /** Mancano meno di 3 ore alla chiusura: si avvisa sopra la barra di scrittura. */
+  windowEndsSoon: boolean;
+  /** Primo messaggio non letto all'apertura (per la riga "N messaggi non letti"). */
+  firstUnreadId: string | null;
+  unreadCount: number;
 };
 
-function mediaKind(type: string | null): "image" | "audio" | "video" | "file" {
+function mediaKind(type: string | null): MediaKind {
   if (type?.startsWith("image") || type === "sticker") return "image";
   if (type?.startsWith("audio")) return "audio";
   if (type?.startsWith("video")) return "video";
   return "file";
+}
+
+/** Tipo del messaggio anche senza file (es. vocali dello storico): dal testo segnaposto. */
+function bodyMediaKind(body: string): MediaKind | null {
+  if (body.startsWith("🎤")) return "audio";
+  if (body.startsWith("📷")) return "image";
+  if (body.startsWith("🎥")) return "video";
+  if (body.startsWith("📄")) return "file";
+  return null;
 }
 
 export async function getWhatsappStatus(): Promise<{ connected: boolean; phoneNumber: string | null }> {
@@ -62,15 +95,29 @@ export async function getConversations(): Promise<ConversationDTO[]> {
   const { tenantId } = await getTenantContext();
 
   // Ultimo messaggio per numero, più i non letti.
-  const latest = await prisma.$queryRaw<
-    { phone: string; body: string; direction: "INBOUND" | "OUTBOUND"; createdAt: Date; clientId: string | null; unread: bigint }[]
-  >`
-    SELECT DISTINCT ON (m.phone) m.phone, m.body, m.direction, m."createdAt",
-      (SELECT c."clientId" FROM whatsapp_messages c WHERE c."tenantId" = m."tenantId" AND c.phone = m.phone AND c."clientId" IS NOT NULL ORDER BY c."createdAt" DESC LIMIT 1) AS "clientId",
-      (SELECT COUNT(*) FROM whatsapp_messages u WHERE u."tenantId" = m."tenantId" AND u.phone = m.phone AND u.direction = 'INBOUND' AND u."readAt" IS NULL) AS unread
-    FROM whatsapp_messages m
-    WHERE m."tenantId" = ${tenantId}
-    ORDER BY m.phone, m."createdAt" DESC`;
+  const [latest, chats] = await Promise.all([
+    prisma.$queryRaw<
+      {
+        phone: string;
+        body: string;
+        direction: "INBOUND" | "OUTBOUND";
+        status: ConversationDTO["lastStatus"];
+        mediaType: string | null;
+        mediaId: string | null;
+        dedupeKey: string | null;
+        createdAt: Date;
+        clientId: string | null;
+        unread: bigint;
+      }[]
+    >`
+      SELECT DISTINCT ON (m.phone) m.phone, m.body, m.direction, m.status, m."mediaType", m."mediaId", m."dedupeKey", m."createdAt",
+        (SELECT c."clientId" FROM whatsapp_messages c WHERE c."tenantId" = m."tenantId" AND c.phone = m.phone AND c."clientId" IS NOT NULL ORDER BY c."createdAt" DESC LIMIT 1) AS "clientId",
+        (SELECT COUNT(*) FROM whatsapp_messages u WHERE u."tenantId" = m."tenantId" AND u.phone = m.phone AND u.direction = 'INBOUND' AND u."readAt" IS NULL) AS unread
+      FROM whatsapp_messages m
+      WHERE m."tenantId" = ${tenantId}
+      ORDER BY m.phone, m."createdAt" DESC`,
+    prisma.whatsappChat.findMany({ where: { tenantId } }),
+  ]);
 
   const clientIds = latest.map((row) => row.clientId).filter((id): id is string => Boolean(id));
   const clients = await prisma.client.findMany({
@@ -78,56 +125,309 @@ export async function getConversations(): Promise<ConversationDTO[]> {
     select: { id: true, firstName: true, lastName: true },
   });
   const names = new Map(clients.map((c) => [c.id, `${c.firstName} ${c.lastName}`.trim()]));
+  const states = new Map(chats.map((c) => [c.phone, c]));
 
   return latest
-    .map((row) => ({
-      phone: row.phone,
-      clientId: row.clientId,
-      name: (row.clientId && names.get(row.clientId)) || `+${row.phone}`,
-      lastMessage: row.body,
-      lastAt: row.createdAt.toISOString(),
-      lastDirection: row.direction,
-      unread: Number(row.unread),
-    }))
+    .map((row) => {
+      const state = states.get(row.phone);
+      const name = row.clientId ? names.get(row.clientId) : undefined;
+      return {
+        phone: row.phone,
+        clientId: row.clientId,
+        name: name || `+${row.phone}`,
+        profileName: name ? null : (state?.profileName ?? null),
+        lastMessage: row.body,
+        lastAt: row.createdAt.toISOString(),
+        lastDirection: row.direction,
+        lastStatus: row.status,
+        lastMedia: row.mediaId ? mediaKind(row.mediaType) : bodyMediaKind(row.body),
+        lastAutomatic: row.dedupeKey !== null,
+        unread: Number(row.unread),
+        pinned: Boolean(state?.pinnedAt),
+        archived: Boolean(state?.archivedAt),
+        markedUnread: Boolean(state?.markedUnreadAt),
+      };
+    })
     .sort((a, b) => b.lastAt.localeCompare(a.lastAt));
 }
 
 export async function getThread(phone: string): Promise<ThreadDTO> {
   const { tenantId } = await getTenantContext();
-  const messages = await prisma.whatsappMessage.findMany({
+  const rows = await prisma.whatsappMessage.findMany({
     where: { tenantId, phone },
-    orderBy: { createdAt: "asc" },
-    take: 500,
+    orderBy: { createdAt: "desc" },
+    take: 800,
   });
-  await prisma.whatsappMessage.updateMany({
-    where: { tenantId, phone, direction: "INBOUND", readAt: null },
-    data: { readAt: new Date() },
-  });
+  const messages = rows.reverse();
+  const unread = messages.filter((m) => m.direction === "INBOUND" && m.readAt === null);
+  if (unread.length > 0) {
+    await prisma.whatsappMessage.updateMany({
+      where: { tenantId, phone, direction: "INBOUND", readAt: null },
+      data: { readAt: new Date() },
+    });
+  }
+  await prisma.whatsappChat.updateMany({ where: { tenantId, phone, markedUnreadAt: { not: null } }, data: { markedUnreadAt: null } });
+
+  const byWamid = new Map(messages.filter((m) => m.wamid).map((m) => [m.wamid!, m]));
   const lastInbound = [...messages].reverse().find((m) => m.direction === "INBOUND");
+  const windowEnds = lastInbound ? lastInbound.createdAt.getTime() + WINDOW_MS : 0;
   return {
-    messages: messages.map((m) => ({
-      id: m.id,
-      direction: m.direction,
-      status: m.status,
-      body: m.body,
-      templateName: m.templateName,
-      automatic: m.dedupeKey !== null,
-      media: m.mediaId ? { kind: mediaKind(m.mediaType), url: `/api/whatsapp/media/${m.id}` } : null,
-      error: m.error,
-      createdAt: m.createdAt.toISOString(),
-    })),
-    windowOpen: Boolean(lastInbound && Date.now() - lastInbound.createdAt.getTime() < WINDOW_MS),
+    messages: messages.map((m) => {
+      const quoted = m.replyToWamid ? byWamid.get(m.replyToWamid) : undefined;
+      return {
+        id: m.id,
+        direction: m.direction,
+        status: m.status,
+        body: m.body,
+        templateName: m.templateName,
+        automatic: m.dedupeKey !== null,
+        media: m.mediaId ? { kind: mediaKind(m.mediaType), url: `/api/whatsapp/media/${m.id}`, mime: m.mediaType } : null,
+        replyTo: quoted
+          ? {
+              id: quoted.id,
+              direction: quoted.direction,
+              body: quoted.body,
+              media: quoted.mediaId ? mediaKind(quoted.mediaType) : bodyMediaKind(quoted.body),
+            }
+          : null,
+        reaction: m.reaction,
+        error: m.error,
+        createdAt: m.createdAt.toISOString(),
+      };
+    }),
+    windowOpen: windowEnds > Date.now(),
+    windowEndsAt: windowEnds > Date.now() ? new Date(windowEnds).toISOString() : null,
+    windowEndsSoon: windowEnds > Date.now() && windowEnds - Date.now() < 3 * 3600_000,
+    firstUnreadId: unread[0]?.id ?? null,
+    unreadCount: unread.length,
   };
 }
 
-export async function sendReply(phone: string, body: string): Promise<{ success: true } | { success: false; error: string }> {
+export async function sendReply(
+  phone: string,
+  body: string
+): Promise<{ success: true; message: MessageDTO } | { success: false; error: string }> {
   const { tenantId } = await getTenantContext();
   const text = body.trim();
   if (!text) return { success: false, error: "Scrivi un messaggio." };
   if (text.length > 4000) return { success: false, error: "Messaggio troppo lungo." };
   const result = await sendWhatsappText(tenantId, { phone, body: text });
+  // Ha risposto una persona: l'assistente si fa da parte in questa chat.
   if (assistantEnabled()) after(() => pauseAssistant(tenantId, normalizePhoneForWhatsapp(phone)));
-  return result.ok ? { success: true } : { success: false, error: result.error };
+  if (!result.ok) return { success: false, error: result.error };
+  return {
+    success: true,
+    message: {
+      id: result.messageId,
+      direction: "OUTBOUND",
+      status: "SENT",
+      body: text,
+      templateName: null,
+      automatic: false,
+      media: null,
+      replyTo: null,
+      reaction: null,
+      error: null,
+      createdAt: new Date().toISOString(),
+    },
+  };
+}
+
+/** "Riprova" su un messaggio scritto a mano che non è partito: si rimanda lo stesso testo. */
+export async function retryFailedMessage(messageId: string): Promise<{ success: true } | { success: false; error: string }> {
+  const { tenantId } = await getTenantContext();
+  const message = await prisma.whatsappMessage.findFirst({
+    where: { id: messageId, tenantId, direction: "OUTBOUND", status: "FAILED" },
+    select: { id: true, phone: true, body: true, clientId: true, templateName: true, mediaId: true },
+  });
+  if (!message) return { success: false, error: "Messaggio non trovato." };
+  if (message.templateName || message.mediaId) return { success: false, error: "Questo messaggio va rimandato dai messaggi pronti." };
+  const result = await sendWhatsappText(tenantId, { phone: message.phone, body: message.body, clientId: message.clientId });
+  if (!result.ok) return { success: false, error: result.error };
+  // Il nuovo invio prende il posto di quello fallito.
+  await prisma.whatsappMessage.delete({ where: { id: message.id } });
+  return { success: true };
+}
+
+/** Fissa in alto, archivia, segna come da leggere (come nel menu della chat su WhatsApp). */
+export async function setChatState(
+  phone: string,
+  change: { pinned?: boolean; archived?: boolean; markedUnread?: boolean }
+): Promise<{ success: true } | { success: false; error: string }> {
+  const { tenantId } = await getTenantContext();
+  const now = new Date();
+  const data = {
+    ...(change.pinned !== undefined ? { pinnedAt: change.pinned ? now : null } : {}),
+    ...(change.archived !== undefined ? { archivedAt: change.archived ? now : null } : {}),
+    ...(change.markedUnread !== undefined ? { markedUnreadAt: change.markedUnread ? now : null } : {}),
+  };
+  if (change.pinned) {
+    const pinned = await prisma.whatsappChat.count({ where: { tenantId, pinnedAt: { not: null }, NOT: { phone } } });
+    if (pinned >= 3) return { success: false, error: "Puoi fissare al massimo 3 chat, come su WhatsApp." };
+  }
+  await prisma.whatsappChat.upsert({
+    where: { tenantId_phone: { tenantId, phone } },
+    create: { tenantId, phone, ...data },
+    update: data,
+  });
+  return { success: true };
+}
+
+export type ChatInfoDTO = {
+  phone: string;
+  profileName: string | null;
+  client: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    email: string | null;
+    notes: string | null;
+    allergies: string | null;
+    healthNotes: string | null;
+    createdAt: string;
+    visits: number;
+    spent: number;
+    lastVisit: string | null;
+    upcoming: { id: string; startTime: string; services: string; operator: string | null; status: string }[];
+    history: { id: string; startTime: string; services: string; status: string }[];
+  } | null;
+  media: { id: string; kind: MediaKind; url: string; createdAt: string }[];
+};
+
+/** Scheda accanto alla chat: chi è, prossimi appuntamenti, ultimi trattamenti, foto e file. */
+export async function getChatInfo(phone: string): Promise<ChatInfoDTO> {
+  const { tenantId } = await getTenantContext();
+  const [chat, linked, media] = await Promise.all([
+    prisma.whatsappChat.findUnique({ where: { tenantId_phone: { tenantId, phone } }, select: { profileName: true } }),
+    prisma.whatsappMessage.findFirst({
+      where: { tenantId, phone, clientId: { not: null } },
+      orderBy: { createdAt: "desc" },
+      select: { clientId: true },
+    }),
+    prisma.whatsappMessage.findMany({
+      where: { tenantId, phone, mediaId: { not: null } },
+      orderBy: { createdAt: "desc" },
+      take: 24,
+      select: { id: true, mediaType: true, createdAt: true },
+    }),
+  ]);
+  const clientId = linked?.clientId ?? (await findClientIdByPhone(tenantId, phone));
+  const now = new Date();
+  const client = clientId
+    ? await prisma.client.findFirst({
+        where: { id: clientId, tenantId },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          notes: true,
+          allergies: true,
+          healthNotes: true,
+          createdAt: true,
+        },
+      })
+    : null;
+
+  let clientInfo: ChatInfoDTO["client"] = null;
+  if (client) {
+    const appointmentSelect = {
+      id: true,
+      startTime: true,
+      status: true,
+      service: { select: { name: true } },
+      extraServices: extraServicesSelect,
+      operator: { select: { firstName: true } },
+    } as const;
+    const [upcoming, history, visits, spent] = await Promise.all([
+      prisma.appointment.findMany({
+        where: { tenantId, clientId: client.id, startTime: { gte: now }, status: { in: ["BOOKED", "CONFIRMED"] } },
+        orderBy: { startTime: "asc" },
+        take: 3,
+        select: appointmentSelect,
+      }),
+      prisma.appointment.findMany({
+        where: { tenantId, clientId: client.id, startTime: { lt: now } },
+        orderBy: { startTime: "desc" },
+        take: 4,
+        select: appointmentSelect,
+      }),
+      prisma.appointment.count({ where: { tenantId, clientId: client.id, status: "COMPLETED" } }),
+      prisma.payment.aggregate({ where: { tenantId, clientId: client.id }, _sum: { amount: true } }),
+    ]);
+    clientInfo = {
+      ...client,
+      createdAt: client.createdAt.toISOString(),
+      visits,
+      spent: spent._sum.amount?.toNumber() ?? 0,
+      lastVisit: history.find((a) => a.status === "COMPLETED")?.startTime.toISOString() ?? null,
+      upcoming: upcoming.map((a) => ({
+        id: a.id,
+        startTime: a.startTime.toISOString(),
+        services: appointmentServiceNames(a),
+        operator: a.operator?.firstName ?? null,
+        status: a.status,
+      })),
+      history: history.map((a) => ({ id: a.id, startTime: a.startTime.toISOString(), services: appointmentServiceNames(a), status: a.status })),
+    };
+  }
+
+  return {
+    phone,
+    profileName: chat?.profileName ?? null,
+    client: clientInfo,
+    media: media.map((m) => ({ id: m.id, kind: mediaKind(m.mediaType), url: `/api/whatsapp/media/${m.id}`, createdAt: m.createdAt.toISOString() })),
+  };
+}
+
+/** Numero non in rubrica appena salvato come cliente: la chat passa sotto il suo nome. */
+export async function linkChatToClient(phone: string, clientId: string): Promise<{ success: true } | { success: false; error: string }> {
+  const { tenantId } = await getTenantContext();
+  const client = await prisma.client.findFirst({ where: { id: clientId, tenantId }, select: { id: true } });
+  if (!client) return { success: false, error: "Cliente non trovata." };
+  await prisma.whatsappMessage.updateMany({ where: { tenantId, phone, clientId: null }, data: { clientId } });
+  return { success: true };
+}
+
+// ── Risposte rapide ("/" nella chat) ─────────────────────────────────────────
+
+export type QuickReplyDTO = { id: string; shortcut: string; body: string };
+
+export async function getQuickReplies(): Promise<QuickReplyDTO[]> {
+  const { tenantId } = await getTenantContext();
+  return prisma.quickReply.findMany({ where: { tenantId }, orderBy: { shortcut: "asc" }, select: { id: true, shortcut: true, body: true } });
+}
+
+export async function saveQuickReply(input: { id?: string; shortcut: string; body: string }): Promise<{ success: true } | { success: false; error: string }> {
+  const { tenantId } = await getTenantContext();
+  const shortcut = input.shortcut.trim().replace(/^\/+/, "").toLowerCase().replace(/\s+/g, "-");
+  const body = input.body.trim();
+  if (!/^[\p{L}\p{N}_-]{1,30}$/u.test(shortcut)) return { success: false, error: "La scorciatoia è una parola sola (es. orari)." };
+  if (!body) return { success: false, error: "Scrivi il testo della risposta." };
+  if (body.length > 4000) return { success: false, error: "Testo troppo lungo." };
+  const clash = await prisma.quickReply.findFirst({ where: { tenantId, shortcut, NOT: input.id ? { id: input.id } : undefined }, select: { id: true } });
+  if (clash) return { success: false, error: `Esiste già /${shortcut}.` };
+  if (input.id) {
+    const updated = await prisma.quickReply.updateMany({ where: { id: input.id, tenantId }, data: { shortcut, body } });
+    if (updated.count === 0) return { success: false, error: "Risposta non trovata." };
+  } else {
+    await prisma.quickReply.create({ data: { tenantId, shortcut, body } });
+  }
+  return { success: true };
+}
+
+export async function deleteQuickReply(id: string): Promise<{ success: true }> {
+  const { tenantId } = await getTenantContext();
+  await prisma.quickReply.deleteMany({ where: { id, tenantId } });
+  return { success: true };
+}
+
+/** Link per prenotare online da sola (dal menu 📎 della chat). */
+export async function getBookingLink(): Promise<string> {
+  const { tenantId } = await getTenantContext();
+  const tenant = await prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, select: { slug: true } });
+  const base = (process.env.APP_BASE_URL ?? "https://beauty.fusionsoft.it").replace(/\/$/, "");
+  return `${base}/embed/${tenant.slug}`;
 }
 
 /** Messaggi del gestionale non usati dalle automazioni: cosa va in ogni parte. */

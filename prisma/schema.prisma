@@ -179,6 +179,8 @@ model Tenant {
   formSubmissions        FormSubmission[]
   whatsappConnection     WhatsappConnection?
   whatsappMessages       WhatsappMessage[]
+  whatsappChats          WhatsappChat[]
+  quickReplies           QuickReply[]
   automations            Automation[]
   automationRuns         AutomationRun[]
   campaigns              Campaign[]
@@ -653,6 +655,10 @@ model WhatsappMessage {
   /// Messaggio automatico non partito già gestito a mano (sparisce dagli avvisi in Oggi).
   handledAt    DateTime?
   readAt       DateTime?
+  /// Messaggio a cui risponde (wamid del messaggio citato, "Rispondi" su WhatsApp).
+  replyToWamid String?
+  /// Reazione della cliente a questo messaggio (emoji), come sotto la bolla su WhatsApp.
+  reaction     String?
   createdAt    DateTime              @default(now())
 
   tenant            Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -663,6 +669,40 @@ model WhatsappMessage {
   @@index([tenantId, phone, createdAt])
   @@index([tenantId, createdAt])
   @@map("whatsapp_messages")
+}
+
+/// Stato di una chat in Messaggi (come su WhatsApp): fissata in alto, archiviata,
+/// segnata come da leggere. Una riga solo per le chat su cui si è fatto qualcosa.
+model WhatsappChat {
+  id             String    @id @default(cuid())
+  tenantId       String
+  phone          String
+  pinnedAt       DateTime?
+  archivedAt     DateTime?
+  markedUnreadAt DateTime?
+  /// Nome che la persona ha sul suo profilo WhatsApp (per i numeri non in rubrica: "~Giulia").
+  profileName    String?
+  updatedAt      DateTime  @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, phone])
+  @@map("whatsapp_chats")
+}
+
+/// Risposta rapida della chat: si richiama scrivendo "/" e la scorciatoia.
+model QuickReply {
+  id        String   @id @default(cuid())
+  tenantId  String
+  shortcut  String
+  body      String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, shortcut])
+  @@map("quick_replies")
 }
 
 /// Import da un altro gestionale (es. GoHighLevel): stato e numeri, per la pagina di import.

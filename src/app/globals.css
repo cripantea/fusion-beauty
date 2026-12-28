@@ -202,3 +202,49 @@
     font-family: var(--font-sans);
   }
 }
+/* ── Messaggi: aspetto di WhatsApp (src/app/dashboard/messages/wa) ─────────────── */
+.wa {
+  --wa-teal: #075e54;
+  --wa-teal-dark: #054d44;
+  --wa-green: #25d366;
+  --wa-accent: #00a884;
+  --wa-panel: #f0f2f5;
+  --wa-wallpaper: #efeae2;
+  --wa-out: #d9fdd3;
+  --wa-in: #ffffff;
+  --wa-text: #111b21;
+  --wa-muted: #667781;
+  --wa-border: #e9edef;
+  --wa-hover: #f5f6f6;
+  --wa-selected: #f0f2f5;
+  --wa-tick-read: #53bdeb;
+  font-family: "Segoe UI", "Helvetica Neue", Helvetica, "Lucida Grande", Arial, Ubuntu, Cantarell, var(--font-sans), sans-serif;
+  color: var(--wa-text);
+}
+.wa h1, .wa h2, .wa h3 {
+  font-family: inherit;
+  letter-spacing: normal;
+}
+.wa-wallpaper {
+  background-color: var(--wa-wallpaper);
+  background-image: url("/whatsapp/doodle.svg");
+  background-size: 300px 300px;
+}
+.wa-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.2) transparent;
+}
+.wa-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.wa-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.2);
+}
+/* Il pulsante "Assistenza" (widget Fusion Desk) coprirebbe il tasto Invia: nei Messaggi si apre dal menu. */
+body:has([data-wa-inbox]) > button[aria-expanded][style*="2147483645"] {
+  display: none !important;
+}
+/* Messaggi occupa tutto lo schermo come WhatsApp Web: niente piè di pagina sotto. */
+main:has([data-wa-inbox]) + footer {
+  display: none;
+}
