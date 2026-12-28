@@ -1,7 +1,10 @@
--- Messaggi come WhatsApp: risposta citata e reazione della cliente sui messaggi,
+-- Messaggi come WhatsApp: risposta citata, reazioni (della cliente e del centro), file mandati dal centro,
 -- stato delle chat (fissata, archiviata, da leggere) e risposte rapide.
 ALTER TABLE "whatsapp_messages" ADD COLUMN "replyToWamid" TEXT;
 ALTER TABLE "whatsapp_messages" ADD COLUMN "reaction" TEXT;
+ALTER TABLE "whatsapp_messages" ADD COLUMN "myReaction" TEXT;
+ALTER TABLE "whatsapp_messages" ADD COLUMN "mediaKey" TEXT;
+ALTER TABLE "whatsapp_messages" ADD COLUMN "mediaName" TEXT;
 
 CREATE TABLE "whatsapp_chats" (
     "id" TEXT NOT NULL,

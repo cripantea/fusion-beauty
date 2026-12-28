@@ -125,8 +125,52 @@ async function send(body: Record<string, unknown>): Promise<FusionWaSendResult> 
   return { ok: true, wamid: typeof res.data.messageId === "string" ? res.data.messageId : null };
 }
 
-export function sendText(tenantId: string, to: string, message: string) {
-  return send({ externalCustomerId: tenantId, toPhoneNumber: to, message });
+export function sendText(tenantId: string, to: string, message: string, options: { replyToWamid?: string | null } = {}) {
+  return send({
+    externalCustomerId: tenantId,
+    toPhoneNumber: to,
+    message,
+    ...(options.replyToWamid ? { replyToMessageId: options.replyToWamid } : {}),
+  });
+}
+
+export type FusionWaMedia = {
+  type: "image" | "document" | "audio" | "video";
+  /** Indirizzo pubblico https da cui Fusion WA scarica il file per caricarlo su Meta. */
+  link: string;
+  filename?: string;
+  caption?: string;
+  /** Audio registrato in chat (ogg/opus): su WhatsApp arriva come messaggio vocale. */
+  voice?: boolean;
+};
+
+/** Foto, video, vocale o documento: come il testo libero, solo entro le 24 ore. */
+export function sendMedia(tenantId: string, to: string, media: FusionWaMedia, options: { replyToWamid?: string | null } = {}) {
+  return send({
+    externalCustomerId: tenantId,
+    toPhoneNumber: to,
+    media,
+    ...(options.replyToWamid ? { replyToMessageId: options.replyToWamid } : {}),
+  });
+}
+
+/** Reazione (emoji) a un messaggio; emoji vuota = toglie la reazione. */
+export function sendReaction(tenantId: string, to: string, wamid: string, emoji: string) {
+  return send({ externalCustomerId: tenantId, toPhoneNumber: to, reaction: { messageId: wamid, emoji } });
+}
+
+/**
+ * Spunte blu per la cliente: segna come letto un suo messaggio (e quelli prima).
+ * Con typing la cliente vede anche "sta scrivendo…" (fino a 25 secondi o alla risposta).
+ */
+export async function markRead(tenantId: string, wamid: string, options: { typing?: boolean } = {}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const res = await request("/api/v1/messages/mark-read", {
+    body: { externalCustomerId: tenantId, messageId: wamid, ...(options.typing ? { typing: true } : {}) },
+    timeoutMs: 8_000,
+  });
+  if (!res.ok) return res;
+  if (res.status >= 400) return { ok: false, error: errorOf(res.data, res.status) };
+  return { ok: true };
 }
 
 export function sendTemplate(tenantId: string, to: string, template: { name: string; language: string; bodyParams: string[] }) {

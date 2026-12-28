@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ChevronDown, ChevronUp, Download, EllipsisVertical, MessageCircle, Phone, Search, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronUp, Download, EllipsisVertical, FileUp, MessageCircle, Phone, Search, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -17,8 +17,10 @@ import {
   getQuickReplies,
   getThread,
   linkChatToClient,
+  reactToMessage,
   retryFailedMessage,
   sendReply,
+  sendTyping,
   setChatState,
   type ChatInfoDTO,
   type ConversationDTO,
@@ -27,10 +29,12 @@ import {
 } from "../actions";
 import { Bubble, type UiMessage } from "./bubble";
 import { ChatList, conversationTitle, type ListFilter } from "./chat-list";
-import { Composer } from "./composer";
+import { AttachPreview } from "./attach-preview";
+import { Composer, type ReplyTarget } from "./composer";
 import { ContactPanel } from "./contact-panel";
 import { NewChatDialog, QuickRepliesDialog, TemplateSendDialog } from "./dialogs";
 import { appointmentWhen, captionOf, dayKey, dayLabel, firstNameOf, prettyPhone } from "./format";
+import { prepareFile, uploadMedia, type PreparedFile } from "./media-prep";
 import { ChatAvatar, IconButton, WaMenu, type MenuEntry } from "./parts";
 
 const POLL_VISIBLE_MS = 5_000;
@@ -105,6 +109,9 @@ export function Inbox({
   const [newWhileUp, setNewWhileUp] = useState(0);
   /** Riga "N messaggi non letti": si fissa all'apertura della chat e resta finché non se ne apre un'altra. */
   const [unreadMark, setUnreadMark] = useState<{ phone: string; id: string; count: number } | null>(null);
+  const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
+  const [attachments, setAttachments] = useState<{ files: PreparedFile[]; asDocument: boolean } | null>(null);
+  const [dragOver, setDragOver] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const unreadRef = useRef(initialConversations.reduce((sum, c) => sum + c.unread, 0));
@@ -226,6 +233,8 @@ export function Inbox({
     setChatSearchOpen(false);
     setChatQuery("");
     setNewWhileUp(0);
+    setReplyTo(null);
+    setAttachments(null);
     initialScrollDone.current = null;
     setSelectedPhone(phone);
   }
@@ -302,25 +311,34 @@ export function Inbox({
 
   // ── Azioni ──────────────────────────────────────────────────────────────────
 
-  async function send(text: string) {
-    if (!selectedPhone) return;
-    const phone = selectedPhone;
-    const temp: UiMessage = {
-      id: `pending-${Date.now()}`,
+  function pendingMessage(body: string, media: UiMessage["media"] = null): UiMessage {
+    return {
+      id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       direction: "OUTBOUND",
       status: "SENT",
       pending: true,
-      body: text,
+      progress: 0,
+      body,
       templateName: null,
       automatic: false,
-      media: null,
-      replyTo: null,
+      media,
+      replyTo: replyTo ? { id: replyTo.id, direction: replyTo.outbound ? "OUTBOUND" : "INBOUND", body: replyTo.body, media: replyTo.media } : null,
       reaction: null,
+      myReaction: null,
+      canQuote: false,
       error: null,
       createdAt: new Date().toISOString(),
     };
+  }
+
+  async function send(text: string) {
+    if (!selectedPhone) return;
+    const phone = selectedPhone;
+    const temp = pendingMessage(text);
+    const quoted = replyTo?.id ?? null;
+    setReplyTo(null);
     setPending((p) => [...p, temp]);
-    const result = await sendReply(phone, text);
+    const result = await sendReply(phone, text, quoted);
     if (result.success) {
       setPending((p) => p.map((m) => (m.id === temp.id ? result.message : m)));
     } else {
@@ -329,6 +347,92 @@ export function Inbox({
     }
     await refreshAll(phone);
     setPending((p) => p.filter((m) => m.id !== temp.id && !(result.success && m.id === result.message.id)));
+  }
+
+  /** Foto, video, documenti e vocali: bolla subito con l'anteprima, poi l'invio con avanzamento. */
+  async function sendFile(phone: string, file: File, options: { caption?: string; voice?: boolean; asDocument?: boolean; quoted?: string | null }) {
+    const kind = options.voice || file.type.startsWith("audio/") ? "audio" : options.asDocument ? "file" : file.type.startsWith("image/") ? "image" : file.type.startsWith("video/") && !/quicktime/.test(file.type) ? "video" : "file";
+    const label = kind === "audio" ? "🎤 Messaggio vocale" : kind === "image" ? "📷 Foto" : kind === "video" ? "🎥 Video" : "📄 Documento";
+    const localUrl = URL.createObjectURL(file);
+    const temp = pendingMessage([label, options.caption].filter(Boolean).join(" · "), {
+      kind,
+      url: localUrl,
+      mime: file.type || null,
+      name: kind === "file" ? file.name : null,
+    });
+    if (options.quoted === null) temp.replyTo = null;
+    setPending((p) => [...p, temp]);
+    const form = new FormData();
+    form.set("phone", phone);
+    form.set("file", file, file.name || (options.voice ? "vocale.ogg" : "file"));
+    if (options.caption) form.set("caption", options.caption);
+    if (options.quoted) form.set("replyToId", options.quoted);
+    if (options.voice) form.set("voice", "1");
+    if (options.asDocument) form.set("document", "1");
+    const result = await uploadMedia(form, (progress) => setPending((p) => p.map((m) => (m.id === temp.id ? { ...m, progress } : m))));
+    if (!result.success) toast.error(result.messageId ? "File non inviato: trovi il motivo sotto il messaggio." : result.error);
+    await refreshAll(phone);
+    setPending((p) => p.filter((m) => m.id !== temp.id));
+    // L'anteprima locale serve ancora un attimo, finché la bolla vera non ha caricato il file.
+    setTimeout(() => URL.revokeObjectURL(localUrl), 30_000);
+    if (selectedRef.current === phone) void getChatInfo(phone).then((data) => selectedRef.current === phone && setInfo(data));
+  }
+
+  async function openAttachments(files: File[], asDocument: boolean) {
+    if (!selectedPhone || !files.length) return;
+    if (thread?.phone === selectedPhone && !thread.windowOpen) {
+      toast.error("Sono passate più di 24 ore: per ora puoi mandare solo un messaggio pronto.");
+      return;
+    }
+    const prepared = await Promise.all(files.slice(0, 10).map((f) => prepareFile(f, asDocument)));
+    setAttachments((current) => ({ files: [...(current?.files ?? []), ...prepared].slice(0, 10), asDocument: current?.asDocument ?? asDocument }));
+  }
+
+  function closeAttachments() {
+    attachments?.files.forEach((f) => f.previewUrl && URL.revokeObjectURL(f.previewUrl));
+    setAttachments(null);
+  }
+
+  async function sendAttachments(captions: Record<string, string>) {
+    if (!selectedPhone || !attachments) return;
+    const phone = selectedPhone;
+    const files = attachments.files.filter((f) => !f.error);
+    const quoted = replyTo?.id ?? null;
+    setAttachments(null);
+    // Come su WhatsApp, uno dopo l'altro nell'ordine scelto; solo il primo cita il messaggio.
+    for (const [i, f] of files.entries()) {
+      await sendFile(phone, f.file, { caption: captions[f.id]?.trim(), asDocument: f.asDocument || f.kind === "document", quoted: i === 0 ? quoted : null });
+      if (i === 0) setReplyTo(null);
+    }
+  }
+
+  async function sendVoice(blob: Blob) {
+    if (!selectedPhone) return;
+    const quoted = replyTo?.id ?? null;
+    const file = new File([blob], "vocale.ogg", { type: "audio/ogg" });
+    await sendFile(selectedPhone, file, { voice: true, quoted });
+    setReplyTo(null);
+  }
+
+  async function react(message: UiMessage, emoji: string) {
+    const next = emoji && emoji !== message.myReaction ? emoji : null;
+    // Subito sotto la bolla; se WhatsApp la rifiuta si torna indietro.
+    setThread((t) => (t ? { ...t, messages: t.messages.map((m) => (m.id === message.id ? { ...m, myReaction: next } : m)) } : t));
+    const result = await reactToMessage(message.id, emoji);
+    if (!result.success) {
+      toast.error(result.error);
+      if (selectedPhone) await loadThread(selectedPhone);
+    }
+  }
+
+  function startReply(message: UiMessage) {
+    setReplyTo({
+      id: message.id,
+      author: message.direction === "OUTBOUND" ? "Tu" : firstName || title,
+      outbound: message.direction === "OUTBOUND",
+      body: message.body,
+      media: message.media?.kind ?? null,
+    });
   }
 
   async function retry(message: UiMessage) {
@@ -394,6 +498,7 @@ export function Inbox({
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (lightbox) setLightbox(null);
+      else if (attachments) closeAttachments();
       else if (chatSearchOpen) {
         setChatSearchOpen(false);
         setChatQuery("");
@@ -401,7 +506,8 @@ export function Inbox({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lightbox, chatSearchOpen, panelOpen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lightbox, chatSearchOpen, panelOpen, attachments]);
 
   const firstName = selected ? firstNameOf(selected.clientId ? selected.name : (selected.profileName ?? "")) : "";
   const nextAppointment = info?.client?.upcoming[0];
@@ -436,7 +542,41 @@ export function Inbox({
 
       {/* Chat aperta: sul telefono a tutto schermo, come l'app */}
       {selected ? (
-        <section className="flex min-w-0 flex-1 flex-col max-md:fixed max-md:inset-0 max-md:z-50 max-md:bg-white">
+        <section
+          className="relative flex min-w-0 flex-1 flex-col max-md:fixed max-md:inset-0 max-md:z-50 max-md:bg-white"
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes("Files")) return;
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+          }}
+          onDrop={(e) => {
+            if (!e.dataTransfer.files.length) return;
+            e.preventDefault();
+            setDragOver(false);
+            void openAttachments(Array.from(e.dataTransfer.files), false);
+          }}
+        >
+          {dragOver ? (
+            <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-[#e9edef]/90">
+              <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-[var(--wa-accent)] px-12 py-10 text-[var(--wa-muted)]">
+                <FileUp className="size-12 text-[var(--wa-accent)]" strokeWidth={1.5} />
+                <span className="text-[16px]">Rilascia qui per mandare a {firstName || title}</span>
+              </div>
+            </div>
+          ) : null}
+          {attachments?.files.length ? (
+            <AttachPreview
+              files={attachments.files}
+              recipient={firstName || title}
+              onAdd={(files) => void openAttachments(files, attachments.asDocument)}
+              onRemove={(id) => setAttachments((a) => (a ? { ...a, files: a.files.filter((f) => f.id !== id) } : a))}
+              onCancel={closeAttachments}
+              onSend={(captions) => void sendAttachments(captions)}
+            />
+          ) : null}
           <header className="flex h-[59px] shrink-0 items-center gap-1 bg-[var(--wa-teal)] pr-2 pl-1 text-white md:gap-3 md:px-4">
             <IconButton label="Indietro" onClick={closeChat} className="text-white hover:bg-white/10 md:hidden">
               <ArrowLeft className="size-6" />
@@ -529,7 +669,15 @@ export function Inbox({
           ) : null}
 
           <div className="relative min-h-0 flex-1">
-            <div ref={scrollRef} onScroll={onScroll} className="wa-wallpaper wa-scroll absolute inset-0 overflow-y-auto pt-2 pb-6">
+            <div
+              ref={scrollRef}
+              onScroll={onScroll}
+              // Una foto che finisce di caricare allunga la chat: se si era in fondo, si resta in fondo.
+              onLoadCapture={(e) => {
+                const el = scrollRef.current;
+                if (el && atBottom && e.target instanceof HTMLImageElement) el.scrollTop = el.scrollHeight;
+              }}
+              className="wa-wallpaper wa-scroll absolute inset-0 overflow-y-auto pt-2 pb-6">
               {thread === null || thread.phone !== selectedPhone ? (
                 <div className="flex justify-center pt-10">
                   <span className="rounded-lg bg-white px-4 py-2 text-[13px] text-[var(--wa-muted)] shadow-sm">Carico i messaggi…</span>
@@ -574,6 +722,8 @@ export function Inbox({
                           onOpenImage={setLightbox}
                           onJumpTo={jumpTo}
                           onRetry={retry}
+                          onReply={startReply}
+                          onReact={(m, emoji) => void react(m, emoji)}
                         />
                       </Fragment>
                     );
@@ -607,7 +757,12 @@ export function Inbox({
             windowEndsSoon={thread?.phone === selectedPhone ? thread.windowEndsSoon : false}
             loading={thread === null || thread.phone !== selectedPhone}
             quickReplies={quickReplies}
+            replyTo={replyTo}
+            onCancelReply={() => setReplyTo(null)}
             onSend={(text) => void send(text)}
+            onAttach={(files, asDocument) => void openAttachments(files, asDocument)}
+            onVoice={(blob) => void sendVoice(blob)}
+            onTyping={() => selectedPhone && void sendTyping(selectedPhone).catch(() => undefined)}
             onOpenTemplates={() => setTemplateFor({ phone: selected.phone, clientId: selected.clientId ?? undefined, name: title })}
             onManageQuickReplies={() => setQuickOpen(true)}
             onBookingLink={getBookingLink}

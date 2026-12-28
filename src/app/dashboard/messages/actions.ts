@@ -7,10 +7,11 @@ import { appointmentServiceNames, extraServicesSelect } from "@/lib/appointment-
 import { getTenantContext } from "@/lib/auth-context";
 import { findClientIdByPhone } from "@/lib/client-phone";
 import { normalizePhoneForWhatsapp } from "@/lib/format";
-import { isFusionWaConfigured, listTemplates } from "@/lib/fusion-wa";
+import { isFusionWaConfigured, listTemplates, markRead, sendReaction } from "@/lib/fusion-wa";
 import { parseStoredSteps, walkSteps } from "@/lib/automations";
 import { prisma } from "@/lib/prisma";
-import { appointmentVars, sendWhatsappTemplate, sendWhatsappText } from "@/lib/whatsapp";
+import { appointmentVars, sendWhatsappMedia, sendWhatsappTemplate, sendWhatsappText } from "@/lib/whatsapp";
+import { publicFileUrl, refreshPublicFile, whatsappKind } from "@/lib/whatsapp-files";
 import { renderVariables, TEMPLATE_VARIABLES } from "@/lib/whatsapp-shared";
 
 const WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -46,11 +47,15 @@ export type MessageDTO = {
   /** Partito da solo (conferma, promemoria…), non scritto da qualcuno del centro. */
   automatic: boolean;
   /** Foto, vocale o file: indirizzo per aprirlo (passa da Fusion WA). */
-  media: { kind: MediaKind; url: string; mime: string | null } | null;
+  media: { kind: MediaKind; url: string; mime: string | null; name: string | null } | null;
   /** Messaggio citato con "Rispondi" (se è in questa chat). */
   replyTo: { id: string; direction: "INBOUND" | "OUTBOUND"; body: string; media: MediaKind | null } | null;
   /** Reazione della cliente (emoji). */
   reaction: string | null;
+  /** Reazione del centro (emoji). */
+  myReaction: string | null;
+  /** Si può rispondere citandolo o reagire (ha un id WhatsApp). */
+  canQuote: boolean;
   error: string | null;
   createdAt: string;
 };
@@ -104,13 +109,14 @@ export async function getConversations(): Promise<ConversationDTO[]> {
         status: ConversationDTO["lastStatus"];
         mediaType: string | null;
         mediaId: string | null;
+        mediaKey: string | null;
         dedupeKey: string | null;
         createdAt: Date;
         clientId: string | null;
         unread: bigint;
       }[]
     >`
-      SELECT DISTINCT ON (m.phone) m.phone, m.body, m.direction, m.status, m."mediaType", m."mediaId", m."dedupeKey", m."createdAt",
+      SELECT DISTINCT ON (m.phone) m.phone, m.body, m.direction, m.status, m."mediaType", m."mediaId", m."mediaKey", m."dedupeKey", m."createdAt",
         (SELECT c."clientId" FROM whatsapp_messages c WHERE c."tenantId" = m."tenantId" AND c.phone = m.phone AND c."clientId" IS NOT NULL ORDER BY c."createdAt" DESC LIMIT 1) AS "clientId",
         (SELECT COUNT(*) FROM whatsapp_messages u WHERE u."tenantId" = m."tenantId" AND u.phone = m.phone AND u.direction = 'INBOUND' AND u."readAt" IS NULL) AS unread
       FROM whatsapp_messages m
@@ -140,7 +146,7 @@ export async function getConversations(): Promise<ConversationDTO[]> {
         lastAt: row.createdAt.toISOString(),
         lastDirection: row.direction,
         lastStatus: row.status,
-        lastMedia: row.mediaId ? mediaKind(row.mediaType) : bodyMediaKind(row.body),
+        lastMedia: row.mediaId || row.mediaKey ? mediaKind(row.mediaType) : bodyMediaKind(row.body),
         lastAutomatic: row.dedupeKey !== null,
         unread: Number(row.unread),
         pinned: Boolean(state?.pinnedAt),
@@ -165,6 +171,9 @@ export async function getThread(phone: string): Promise<ThreadDTO> {
       where: { tenantId, phone, direction: "INBOUND", readAt: null },
       data: { readAt: new Date() },
     });
+    // Spunte blu anche per la cliente, come quando si apre la chat sul telefono.
+    const lastWamid = [...unread].reverse().find((m) => m.wamid)?.wamid;
+    if (lastWamid) after(() => markRead(tenantId, lastWamid).then(() => undefined));
   }
   await prisma.whatsappChat.updateMany({ where: { tenantId, phone, markedUnreadAt: { not: null } }, data: { markedUnreadAt: null } });
 
@@ -181,16 +190,21 @@ export async function getThread(phone: string): Promise<ThreadDTO> {
         body: m.body,
         templateName: m.templateName,
         automatic: m.dedupeKey !== null,
-        media: m.mediaId ? { kind: mediaKind(m.mediaType), url: `/api/whatsapp/media/${m.id}`, mime: m.mediaType } : null,
+        media:
+          m.mediaId || m.mediaKey
+            ? { kind: m.body.startsWith("📄") ? "file" : mediaKind(m.mediaType), url: `/api/whatsapp/media/${m.id}`, mime: m.mediaType, name: m.mediaName }
+            : null,
         replyTo: quoted
           ? {
               id: quoted.id,
               direction: quoted.direction,
               body: quoted.body,
-              media: quoted.mediaId ? mediaKind(quoted.mediaType) : bodyMediaKind(quoted.body),
+              media: quoted.mediaId || quoted.mediaKey ? mediaKind(quoted.mediaType) : bodyMediaKind(quoted.body),
             }
           : null,
         reaction: m.reaction,
+        myReaction: m.myReaction,
+        canQuote: Boolean(m.wamid) && m.status !== "FAILED",
         error: m.error,
         createdAt: m.createdAt.toISOString(),
       };
@@ -205,13 +219,20 @@ export async function getThread(phone: string): Promise<ThreadDTO> {
 
 export async function sendReply(
   phone: string,
-  body: string
+  body: string,
+  replyToId?: string | null
 ): Promise<{ success: true; message: MessageDTO } | { success: false; error: string }> {
   const { tenantId } = await getTenantContext();
   const text = body.trim();
   if (!text) return { success: false, error: "Scrivi un messaggio." };
   if (text.length > 4000) return { success: false, error: "Messaggio troppo lungo." };
-  const result = await sendWhatsappText(tenantId, { phone, body: text });
+  const quoted = replyToId
+    ? await prisma.whatsappMessage.findFirst({
+        where: { id: replyToId, tenantId, phone },
+        select: { id: true, direction: true, body: true, wamid: true, mediaId: true, mediaKey: true, mediaType: true },
+      })
+    : null;
+  const result = await sendWhatsappText(tenantId, { phone, body: text, replyToWamid: quoted?.wamid ?? null });
   // Ha risposto una persona: l'assistente si fa da parte in questa chat.
   if (assistantEnabled()) after(() => pauseAssistant(tenantId, normalizePhoneForWhatsapp(phone)));
   if (!result.ok) return { success: false, error: result.error };
@@ -225,12 +246,52 @@ export async function sendReply(
       templateName: null,
       automatic: false,
       media: null,
-      replyTo: null,
+      replyTo: quoted?.wamid
+        ? {
+            id: quoted.id,
+            direction: quoted.direction,
+            body: quoted.body,
+            media: quoted.mediaId || quoted.mediaKey ? mediaKind(quoted.mediaType) : bodyMediaKind(quoted.body),
+          }
+        : null,
       reaction: null,
+      myReaction: null,
+      canQuote: true,
       error: null,
       createdAt: new Date().toISOString(),
     },
   };
+}
+
+/** Reazione del centro a un messaggio (emoji vuota = la toglie), come tenendo premuto su WhatsApp. */
+export async function reactToMessage(messageId: string, emoji: string): Promise<{ success: true } | { success: false; error: string }> {
+  const { tenantId } = await getTenantContext();
+  const value = emoji.trim();
+  if (value.length > 16) return { success: false, error: "Reazione non valida." };
+  const message = await prisma.whatsappMessage.findFirst({
+    where: { id: messageId, tenantId },
+    select: { id: true, phone: true, wamid: true, myReaction: true },
+  });
+  if (!message?.wamid) return { success: false, error: "A questo messaggio non si può reagire." };
+  const next = value && value !== message.myReaction ? value : "";
+  const result = await sendReaction(tenantId, message.phone, message.wamid, next);
+  if (!result.ok) {
+    const closed = /131047|re-engagement|24/i.test(result.error);
+    return { success: false, error: closed ? "Sono passate più di 24 ore dall'ultimo messaggio: WhatsApp non permette di reagire." : result.error };
+  }
+  await prisma.whatsappMessage.update({ where: { id: message.id }, data: { myReaction: next || null } });
+  return { success: true };
+}
+
+/** "Sta scrivendo…" per la cliente mentre si scrive la risposta (WhatsApp lo mostra fino a 25 secondi). */
+export async function sendTyping(phone: string): Promise<void> {
+  const { tenantId } = await getTenantContext();
+  const last = await prisma.whatsappMessage.findFirst({
+    where: { tenantId, phone, direction: "INBOUND", wamid: { not: null }, createdAt: { gte: new Date(Date.now() - WINDOW_MS) } },
+    orderBy: { createdAt: "desc" },
+    select: { wamid: true },
+  });
+  if (last?.wamid) await markRead(tenantId, last.wamid, { typing: true });
 }
 
 /** "Riprova" su un messaggio scritto a mano che non è partito: si rimanda lo stesso testo. */
@@ -238,12 +299,52 @@ export async function retryFailedMessage(messageId: string): Promise<{ success: 
   const { tenantId } = await getTenantContext();
   const message = await prisma.whatsappMessage.findFirst({
     where: { id: messageId, tenantId, direction: "OUTBOUND", status: "FAILED" },
-    select: { id: true, phone: true, body: true, clientId: true, templateName: true, mediaId: true },
+    select: {
+      id: true,
+      phone: true,
+      body: true,
+      clientId: true,
+      templateName: true,
+      mediaId: true,
+      mediaKey: true,
+      mediaType: true,
+      mediaName: true,
+      replyToWamid: true,
+    },
   });
   if (!message) return { success: false, error: "Messaggio non trovato." };
-  if (message.templateName || message.mediaId) return { success: false, error: "Questo messaggio va rimandato dai messaggi pronti." };
-  const result = await sendWhatsappText(tenantId, { phone: message.phone, body: message.body, clientId: message.clientId });
-  if (!result.ok) return { success: false, error: result.error };
+  if (message.templateName || (message.mediaId && !message.mediaKey)) return { success: false, error: "Questo messaggio va rimandato dai messaggi pronti." };
+  let result;
+  if (message.mediaKey) {
+    // File mandato da qui: si rimanda lo stesso file.
+    const name = await refreshPublicFile(message.mediaKey);
+    if (!name) return { success: false, error: "Il file non c'è più: mandalo di nuovo." };
+    const mime = message.mediaType ?? "application/octet-stream";
+    const voice = message.body.startsWith("🎤");
+    const kind = voice ? "audio" : message.body.startsWith("📄") ? "document" : whatsappKind(mime);
+    const caption = message.body.split(" · ").slice(1).join(" · ");
+    result = await sendWhatsappMedia(tenantId, {
+      phone: message.phone,
+      mime,
+      mediaKey: message.mediaKey,
+      clientId: message.clientId,
+      replyToWamid: message.replyToWamid,
+      media: {
+        type: kind,
+        link: publicFileUrl(name),
+        ...(kind === "document" ? { filename: message.mediaName ?? "documento" } : {}),
+        ...(caption && kind !== "audio" ? { caption } : {}),
+        ...(voice ? { voice: true } : {}),
+      },
+    });
+  } else {
+    result = await sendWhatsappText(tenantId, { phone: message.phone, body: message.body, clientId: message.clientId, replyToWamid: message.replyToWamid });
+  }
+  if (!result.ok) {
+    // Resta solo il messaggio fallito di prima, senza un doppione.
+    if (result.messageId) await prisma.whatsappMessage.deleteMany({ where: { id: result.messageId, tenantId } });
+    return { success: false, error: result.error };
+  }
   // Il nuovo invio prende il posto di quello fallito.
   await prisma.whatsappMessage.delete({ where: { id: message.id } });
   return { success: true };
@@ -305,10 +406,10 @@ export async function getChatInfo(phone: string): Promise<ChatInfoDTO> {
       select: { clientId: true },
     }),
     prisma.whatsappMessage.findMany({
-      where: { tenantId, phone, mediaId: { not: null } },
+      where: { tenantId, phone, OR: [{ mediaId: { not: null } }, { mediaKey: { not: null } }] },
       orderBy: { createdAt: "desc" },
       take: 24,
-      select: { id: true, mediaType: true, createdAt: true },
+      select: { id: true, mediaType: true, body: true, createdAt: true },
     }),
   ]);
   const clientId = linked?.clientId ?? (await findClientIdByPhone(tenantId, phone));
@@ -376,7 +477,7 @@ export async function getChatInfo(phone: string): Promise<ChatInfoDTO> {
     phone,
     profileName: chat?.profileName ?? null,
     client: clientInfo,
-    media: media.map((m) => ({ id: m.id, kind: mediaKind(m.mediaType), url: `/api/whatsapp/media/${m.id}`, createdAt: m.createdAt.toISOString() })),
+    media: media.map((m) => ({ id: m.id, kind: m.body.startsWith("📄") ? ("file" as const) : mediaKind(m.mediaType), url: `/api/whatsapp/media/${m.id}`, createdAt: m.createdAt.toISOString() })),
   };
 }
 

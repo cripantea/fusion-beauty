@@ -1,7 +1,7 @@
 "use client";
 
-import { Bot, ChevronDown, Download, FileText, ImageIcon, Mic, RotateCw, Video } from "lucide-react";
-import { useState } from "react";
+import { Bot, ChevronDown, Download, FileText, ImageIcon, Mic, Plus, Reply, RotateCw, SmilePlus, Video } from "lucide-react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { cn } from "@/lib/utils";
@@ -9,10 +9,17 @@ import { friendlyWhatsappError } from "@/lib/whatsapp-errors";
 
 import type { MediaKind, MessageDTO } from "../actions";
 import { captionOf, clock, emojiOnlyCount, formatWhatsappText, plainText } from "./format";
+import { EmojiPicker } from "./emoji-picker";
 import { BubbleTail, Ticks, WaMenu } from "./parts";
 import { VoicePlayer } from "./voice-player";
 
-export type UiMessage = MessageDTO & { pending?: boolean };
+export type UiMessage = MessageDTO & {
+  pending?: boolean;
+  /** File in invio: avanzamento da 0 a 1. */
+  progress?: number;
+};
+
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 const AUTOMATIC_LABELS: Record<string, string> = {
   conferma_appuntamento: "Conferma appuntamento",
@@ -51,6 +58,8 @@ export function Bubble({
   onOpenImage,
   onJumpTo,
   onRetry,
+  onReply,
+  onReact,
 }: {
   message: UiMessage;
   /** Primo di un gruppo di messaggi dello stesso lato: ha la codina e più spazio sopra. */
@@ -62,8 +71,14 @@ export function Bubble({
   onOpenImage: (url: string) => void;
   onJumpTo: (messageId: string) => void;
   onRetry: (message: UiMessage) => void;
+  onReply: (message: UiMessage) => void;
+  onReact: (message: UiMessage, emoji: string) => void;
 }) {
   const [mediaFailed, setMediaFailed] = useState(false);
+  const [reactOpen, setReactOpen] = useState(false);
+  const [swipe, setSwipe] = useState(0);
+  const touch = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> | null; moved: boolean } | null>(null);
+  const interactive = message.canQuote && !message.pending;
   const outbound = message.direction === "OUTBOUND";
   const color = outbound ? "var(--wa-out)" : "var(--wa-in)";
   const status = message.pending ? "PENDING" : message.status;
@@ -83,6 +98,8 @@ export function Bubble({
   );
 
   const menuItems = [
+    { label: "Rispondi", hidden: !interactive, onClick: () => onReply(message) },
+    { label: "Reagisci", hidden: !interactive, onClick: () => setReactOpen(true) },
     {
       label: "Copia",
       hidden: !caption,
@@ -91,34 +108,95 @@ export function Bubble({
       },
     },
     { label: "Apri il file", hidden: !media || media.kind === "audio", onClick: () => window.open(media!.url, "_blank", "noopener") },
-    { label: "Scarica", hidden: !media, onClick: () => downloadMedia(media!.url, media!.kind) },
+    { label: "Scarica", hidden: !media || message.pending, onClick: () => downloadMedia(media!.url) },
   ];
+
+  // Sul telefono: tieni premuto per reagire, scorri verso destra per rispondere (come WhatsApp).
+  const touchHandlers = interactive
+    ? {
+        onTouchStart: (e: React.TouchEvent) => {
+          const t = e.touches[0]!;
+          touch.current = { x: t.clientX, y: t.clientY, moved: false, timer: setTimeout(() => !touch.current?.moved && setReactOpen(true), 450) };
+        },
+        onTouchMove: (e: React.TouchEvent) => {
+          const start = touch.current;
+          if (!start) return;
+          const t = e.touches[0]!;
+          const dx = t.clientX - start.x;
+          const dy = Math.abs(t.clientY - start.y);
+          if (Math.abs(dx) > 8 || dy > 8) {
+            start.moved = true;
+            if (start.timer) clearTimeout(start.timer);
+          }
+          if (dy < 30 && dx > 0) setSwipe(Math.min(dx, 90));
+        },
+        onTouchEnd: () => {
+          if (touch.current?.timer) clearTimeout(touch.current.timer);
+          if (swipe > 60) onReply(message);
+          setSwipe(0);
+          touch.current = null;
+        },
+      }
+    : {};
+
+  const reactionBar = reactOpen ? (
+    <ReactionBar
+      outbound={outbound}
+      current={message.myReaction}
+      onPick={(emoji) => {
+        setReactOpen(false);
+        onReact(message, emoji);
+      }}
+      onReply={() => {
+        setReactOpen(false);
+        onReply(message);
+      }}
+      onClose={() => setReactOpen(false)}
+    />
+  ) : null;
+
+  const hoverReact = interactive ? (
+    <button
+      type="button"
+      aria-label="Reagisci"
+      onClick={() => setReactOpen(true)}
+      className={cn(
+        "flex size-7 shrink-0 items-center justify-center self-center rounded-full bg-black/5 text-[#8696a0] opacity-0 transition-opacity group-hover/row:opacity-100 hover:bg-black/10 max-md:hidden",
+        reactOpen && "opacity-100"
+      )}
+    >
+      <SmilePlus className="size-4" />
+    </button>
+  ) : null;
 
   if (bigEmoji) {
     return (
-      <Row outbound={outbound} first={first} id={message.id} focused={focused}>
-        <div className={cn("relative flex flex-col px-1", outbound ? "items-end" : "items-start")}>
+      <Row outbound={outbound} first={first} id={message.id} focused={focused} swipe={swipe} side={hoverReact}>
+        <div className={cn("relative flex flex-col px-1", outbound ? "items-end" : "items-start", hasReactions(message) && "mb-3")} {...touchHandlers}>
+          {reactionBar}
           <span className={cn("leading-none", bigEmoji === 1 ? "text-[48px]" : bigEmoji === 2 ? "text-[40px]" : "text-[32px]")}>{message.body.trim()}</span>
           <span className="mt-1 rounded-full bg-white/80 px-1.5 py-0.5 shadow-sm">{meta}</span>
-          <Reaction emoji={message.reaction} outbound={outbound} />
+          <Reactions message={message} outbound={outbound} onRemoveMine={() => onReact(message, "")} />
         </div>
       </Row>
     );
   }
 
   return (
-    <Row outbound={outbound} first={first} id={message.id} focused={focused}>
+    <Row outbound={outbound} first={first} id={message.id} focused={focused} swipe={swipe} side={hoverReact}>
       <div
+        {...touchHandlers}
         className={cn(
           "group relative max-w-[min(85%,560px)] rounded-[7.5px] text-[14.2px] leading-[19px] shadow-[0_1px_0.5px_rgba(11,20,26,.13)] md:max-w-[65%]",
           first && (outbound ? "rounded-tr-none" : "rounded-tl-none"),
           media ? "p-[3px]" : "px-[9px] pt-[6px] pb-[8px]",
-          message.reaction && "mb-3",
+          hasReactions(message) && "mb-3",
           message.automatic && outbound && "ring-1 ring-[#b8e6b0]"
         )}
         style={{ background: color }}
       >
         {first ? <BubbleTail side={outbound ? "out" : "in"} color={outbound ? "#d9fdd3" : "#ffffff"} /> : null}
+        {reactionBar}
 
         {menuItems.some((i) => !i.hidden) ? (
           <div className="absolute top-0.5 right-0.5 z-10 opacity-0 transition-opacity group-hover:opacity-100 data-[popup-open]:opacity-100 max-md:hidden">
@@ -171,6 +249,7 @@ export function Bubble({
         {media ? (
           <MediaContent
             media={media}
+            progress={message.pending ? (message.progress ?? 0) : null}
             outbound={outbound}
             contactName={contactName}
             contactSeed={contactSeed}
@@ -208,47 +287,144 @@ export function Bubble({
           </div>
         ) : null}
 
-        <Reaction emoji={message.reaction} outbound={outbound} />
+        <Reactions message={message} outbound={outbound} onRemoveMine={() => onReact(message, "")} />
       </div>
     </Row>
   );
 }
 
-function Row({ outbound, first, id, focused, children }: { outbound: boolean; first: boolean; id: string; focused?: boolean; children: React.ReactNode }) {
+function hasReactions(message: UiMessage) {
+  return Boolean(message.reaction || message.myReaction);
+}
+
+function Row({
+  outbound,
+  first,
+  id,
+  focused,
+  swipe = 0,
+  side,
+  children,
+}: {
+  outbound: boolean;
+  first: boolean;
+  id: string;
+  focused?: boolean;
+  /** Spostamento verso destra mentre si scorre per rispondere. */
+  swipe?: number;
+  /** Pulsante accanto alla bolla (reagisci), visibile passando col mouse. */
+  side?: React.ReactNode;
+  children: React.ReactNode;
+}) {
   return (
     <div
       data-message-id={id}
-      className={cn(
-        "flex px-[4%] transition-colors duration-700 md:px-[7%]",
-        outbound ? "justify-end" : "justify-start",
-        first ? "mt-3" : "mt-0.5",
-        focused && "bg-[#0b141a]/10"
-      )}
+      className={cn("group/row relative px-[4%] transition-colors duration-700 md:px-[7%]", first ? "mt-3" : "mt-0.5", focused && "bg-[#0b141a]/10")}
     >
-      {children}
+      {swipe > 0 ? (
+        <span
+          className="absolute top-1/2 left-2 flex size-8 -translate-y-1/2 items-center justify-center rounded-full bg-white/80 text-[#54656f] shadow-sm"
+          style={{ opacity: Math.min(1, swipe / 60) }}
+          aria-hidden
+        >
+          <Reply className="size-4" />
+        </span>
+      ) : null}
+      <div
+        className={cn("flex w-full items-center gap-2", outbound ? "flex-row-reverse" : "flex-row")}
+        style={{ transform: swipe ? `translateX(${swipe}px)` : undefined, transition: swipe ? "none" : "transform .2s" }}
+      >
+        {children}
+        {side}
+      </div>
     </div>
   );
 }
 
-function Reaction({ emoji, outbound }: { emoji: string | null; outbound: boolean }) {
-  if (!emoji) return null;
+/** Reazioni sotto la bolla: della cliente e del centro (tocca la tua per toglierla). */
+function Reactions({ message, outbound, onRemoveMine }: { message: UiMessage; outbound: boolean; onRemoveMine: () => void }) {
+  if (!hasReactions(message)) return null;
+  const same = message.reaction && message.reaction === message.myReaction;
+  const emojis = same ? [message.reaction!] : [message.reaction, message.myReaction].filter((e): e is string => Boolean(e));
+  const count = (message.reaction ? 1 : 0) + (message.myReaction ? 1 : 0);
+  const title = [message.reaction ? `Cliente: ${message.reaction}` : null, message.myReaction ? `Tu: ${message.myReaction} (tocca per togliere)` : null]
+    .filter(Boolean)
+    .join(" · ");
   return (
-    <span
+    <button
+      type="button"
+      onClick={message.myReaction ? onRemoveMine : undefined}
       className={cn(
-        "absolute -bottom-4 flex h-6 min-w-6 items-center justify-center rounded-full border border-[var(--wa-border)] bg-white px-1 text-[14px] shadow-sm",
-        outbound ? "right-2" : "left-2"
+        "absolute -bottom-4 z-[1] flex h-6 min-w-6 items-center justify-center gap-0.5 rounded-full border border-[var(--wa-border)] bg-white px-1.5 text-[14px] shadow-sm",
+        outbound ? "right-2" : "left-2",
+        !message.myReaction && "cursor-default"
       )}
-      title="Reazione della cliente"
+      title={title}
     >
-      {emoji}
-    </span>
+      {emojis.map((e) => (
+        <span key={e}>{e}</span>
+      ))}
+      {count > 1 ? <span className="ml-0.5 text-[12px] text-[var(--wa-muted)]">{count}</span> : null}
+    </button>
   );
 }
 
-function downloadMedia(url: string, kind: MediaKind) {
+function ReactionBar({
+  outbound,
+  current,
+  onPick,
+  onReply,
+  onClose,
+}: {
+  outbound: boolean;
+  current: string | null;
+  onPick: (emoji: string) => void;
+  onReply: () => void;
+  onClose: () => void;
+}) {
+  const [more, setMore] = useState(false);
+  return (
+    <>
+      <div className="fixed inset-0 z-40" onClick={onClose} onTouchStart={(e) => e.stopPropagation()} aria-hidden />
+      <div className={cn("absolute bottom-full z-50 mb-1.5 flex flex-col gap-1", outbound ? "right-0 items-end" : "left-0 items-start")}>
+        {more ? (
+          <div className="w-[min(340px,90vw)] overflow-hidden rounded-xl bg-white shadow-[0_2px_10px_rgba(11,20,26,.25)]">
+            <EmojiPicker onPick={onPick} />
+          </div>
+        ) : null}
+        <div className="flex items-center gap-0.5 rounded-full bg-white px-1.5 py-1 shadow-[0_2px_10px_rgba(11,20,26,.25)]">
+          {QUICK_REACTIONS.map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              onClick={() => onPick(emoji)}
+              className={cn("flex size-9 items-center justify-center rounded-full text-[22px] transition-transform hover:scale-125", current === emoji && "bg-[#e9edef]")}
+              aria-label={`Reagisci con ${emoji}`}
+            >
+              {emoji}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setMore((v) => !v)}
+            aria-label="Altre emoji"
+            className="flex size-9 items-center justify-center rounded-full bg-[#f0f2f5] text-[#54656f] hover:bg-[#e9edef]"
+          >
+            <Plus className="size-5" />
+          </button>
+          <span className="mx-0.5 h-6 w-px bg-[var(--wa-border)] md:hidden" />
+          <button type="button" onClick={onReply} aria-label="Rispondi" className="flex size-9 items-center justify-center rounded-full text-[#54656f] hover:bg-[#f0f2f5] md:hidden">
+            <Reply className="size-5" />
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function downloadMedia(url: string) {
   const a = document.createElement("a");
-  a.href = url;
-  a.download = kind === "image" ? "foto.jpg" : kind === "audio" ? "vocale.ogg" : kind === "video" ? "video.mp4" : "documento";
+  a.href = url.startsWith("blob:") ? url : `${url}?download`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -256,6 +432,7 @@ function downloadMedia(url: string, kind: MediaKind) {
 
 function MediaContent({
   media,
+  progress,
   outbound,
   contactName,
   contactSeed,
@@ -264,6 +441,8 @@ function MediaContent({
   overlayMeta,
 }: {
   media: NonNullable<MessageDTO["media"]>;
+  /** In invio (0..1), altrimenti null. */
+  progress: number | null;
   outbound: boolean;
   contactName: string;
   contactSeed: string;
@@ -283,6 +462,7 @@ function MediaContent({
       <button type="button" onClick={() => onOpenImage(media.url)} className="relative block overflow-hidden rounded-[6px]">
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src={media.url} alt="Foto" loading="lazy" onError={onFailed} className="block max-h-[330px] w-[min(330px,70vw)] bg-[#cfd8dc] object-cover" />
+        {progress !== null ? <UploadRing progress={progress} /> : null}
         {overlayMeta ? (
           <span className="absolute inset-x-0 bottom-0 flex justify-end bg-gradient-to-t from-black/45 to-transparent px-2 pt-6 pb-1.5">{overlayMeta}</span>
         ) : null}
@@ -290,24 +470,58 @@ function MediaContent({
     );
   }
   if (media.kind === "video") {
-    return <video controls preload="metadata" src={media.url} onError={onFailed} className="block max-h-[330px] w-[min(330px,70vw)] rounded-[6px] bg-black" />;
+    return (
+      <div className="relative">
+        <video controls={progress === null} preload="metadata" src={media.url} onError={onFailed} className="block max-h-[330px] w-[min(330px,70vw)] rounded-[6px] bg-black" />
+        {progress !== null ? <UploadRing progress={progress} /> : null}
+      </div>
+    );
   }
-  const isPdf = media.mime?.includes("pdf");
+  const ext = (media.name?.split(".").pop() ?? (media.mime?.includes("pdf") ? "pdf" : "")).toUpperCase().slice(0, 4);
+  const isPdf = ext === "PDF";
   return (
     <a
-      href={media.url}
+      href={progress === null ? media.url : undefined}
       target="_blank"
       rel="noopener noreferrer"
       className={cn("flex w-[min(300px,66vw)] items-center gap-3 rounded-[6px] px-3 py-3", outbound ? "bg-[#c8f0c0]" : "bg-[#f5f6f6]")}
     >
       <span className={cn("flex h-10 w-8 shrink-0 items-center justify-center rounded-[3px] text-[9px] font-bold text-white", isPdf ? "bg-[#e5584f]" : "bg-[#5d7bd5]")}>
-        {isPdf ? "PDF" : "FILE"}
+        {ext || "FILE"}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[14px] text-[var(--wa-text)]">{isPdf ? "Documento PDF" : "Documento"}</span>
-        <span className="block text-[12px] text-[var(--wa-muted)]">Tocca per aprire</span>
+        <span className="block truncate text-[14px] text-[var(--wa-text)]">{media.name ?? (isPdf ? "Documento PDF" : "Documento")}</span>
+        <span className="block text-[12px] text-[var(--wa-muted)]">
+          {progress !== null ? `Invio… ${Math.round(progress * 100)}%` : "Tocca per aprire"}
+        </span>
       </span>
       <Download className="size-5 shrink-0 text-[var(--wa-muted)]" />
     </a>
+  );
+}
+
+/** Cerchio di avanzamento sopra una foto o un video in invio. */
+function UploadRing({ progress }: { progress: number }) {
+  const r = 20;
+  const c = 2 * Math.PI * r;
+  return (
+    <span className="absolute inset-0 flex items-center justify-center bg-black/25">
+      <svg width="52" height="52" viewBox="0 0 52 52" className="rounded-full bg-black/40" aria-label="Invio in corso">
+        <circle cx="26" cy="26" r={r} fill="none" stroke="rgba(255,255,255,.3)" strokeWidth="3" />
+        <circle
+          cx="26"
+          cy="26"
+          r={r}
+          fill="none"
+          stroke="#fff"
+          strokeWidth="3"
+          strokeLinecap="round"
+          strokeDasharray={c}
+          strokeDashoffset={c * (1 - Math.max(0.04, progress))}
+          transform="rotate(-90 26 26)"
+          className="transition-[stroke-dashoffset] duration-200"
+        />
+      </svg>
+    </span>
   );
 }

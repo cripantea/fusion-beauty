@@ -2,7 +2,7 @@ import { assistantEnabled, pauseAssistant, routeToAssistant } from "@/lib/assist
 import { findClientIdByPhone } from "@/lib/client-phone";
 import { appointmentOperatorNames, appointmentServiceNames } from "@/lib/appointment-services";
 import { normalizePhoneForWhatsapp } from "@/lib/format";
-import { isFusionWaConfigured, sendTemplate, sendText } from "@/lib/fusion-wa";
+import { isFusionWaConfigured, sendMedia, sendTemplate, sendText, type FusionWaMedia } from "@/lib/fusion-wa";
 import { prisma } from "@/lib/prisma";
 import { fillTemplateBody, type TemplateVars } from "@/lib/whatsapp-shared";
 
@@ -41,10 +41,13 @@ export async function hasActiveWhatsapp(tenantId: string) {
 export type SendOutcome = { ok: true; messageId: string } | { ok: false; error: string; messageId?: string };
 
 /** Testo libero: Meta lo consegna solo se la cliente ha scritto nelle ultime 24 ore. */
-export async function sendWhatsappText(tenantId: string, input: { phone: string; body: string; clientId?: string | null; dedupeKey?: string }): Promise<SendOutcome> {
+export async function sendWhatsappText(
+  tenantId: string,
+  input: { phone: string; body: string; clientId?: string | null; replyToWamid?: string | null; dedupeKey?: string }
+): Promise<SendOutcome> {
   if (!(await hasActiveWhatsapp(tenantId))) return { ok: false, error: "WhatsApp non è collegato." };
   const phone = normalizePhoneForWhatsapp(input.phone);
-  const result = await sendText(tenantId, phone, input.body);
+  const result = await sendText(tenantId, phone, input.body, { replyToWamid: input.replyToWamid });
   const message = await prisma.whatsappMessage.create({
     data: {
       tenantId,
@@ -56,9 +59,55 @@ export async function sendWhatsappText(tenantId: string, input: { phone: string;
       wamid: result.ok ? result.wamid : null,
       error: result.ok ? null : result.error,
       dedupeKey: input.dedupeKey ?? null,
+      replyToWamid: input.replyToWamid ?? null,
     },
   });
   return result.ok ? { ok: true, messageId: message.id } : { ok: false, error: result.error };
+}
+
+const MEDIA_PLACEHOLDERS: Record<FusionWaMedia["type"], string> = {
+  image: "📷 Foto",
+  video: "🎥 Video",
+  audio: "🎤 Messaggio vocale",
+  document: "📄 Documento",
+};
+
+/**
+ * Foto, video, vocale o documento mandato dalla chat. Il file è già nell'archivio
+ * (mediaKey) e raggiungibile da Fusion WA all'indirizzo pubblico `link`.
+ */
+export async function sendWhatsappMedia(
+  tenantId: string,
+  input: {
+    phone: string;
+    media: FusionWaMedia;
+    mime: string;
+    mediaKey: string;
+    clientId?: string | null;
+    replyToWamid?: string | null;
+  }
+): Promise<SendOutcome> {
+  if (!(await hasActiveWhatsapp(tenantId))) return { ok: false, error: "WhatsApp non è collegato." };
+  const phone = normalizePhoneForWhatsapp(input.phone);
+  const label = input.media.voice ? MEDIA_PLACEHOLDERS.audio : input.media.type === "audio" ? "🎵 Audio" : MEDIA_PLACEHOLDERS[input.media.type];
+  const result = await sendMedia(tenantId, phone, input.media, { replyToWamid: input.replyToWamid });
+  const message = await prisma.whatsappMessage.create({
+    data: {
+      tenantId,
+      clientId: input.clientId ?? (await findClientIdByPhone(tenantId, phone)),
+      phone,
+      direction: "OUTBOUND",
+      status: result.ok ? "SENT" : "FAILED",
+      body: [label, input.media.caption].filter(Boolean).join(" · "),
+      mediaType: input.mime,
+      mediaKey: input.mediaKey,
+      mediaName: input.media.filename ?? null,
+      wamid: result.ok ? result.wamid : null,
+      error: result.ok ? null : result.error,
+      replyToWamid: input.replyToWamid ?? null,
+    },
+  });
+  return result.ok ? { ok: true, messageId: message.id } : { ok: false, error: result.error, messageId: message.id };
 }
 
 /** Template approvato: l'unico modo per scrivere per primi a una cliente. */
@@ -158,12 +207,17 @@ export function inboundMessageText(message: { type?: string; [key: string]: unkn
 const MEDIA_TYPES = new Set(["image", "audio", "video", "document", "sticker"]);
 
 /** File allegato (foto, vocale…): id su Meta e tipo, per aprirlo da Messaggi. */
-export function messageMedia(message: { type?: string; [key: string]: unknown }): { mediaId: string | null; mediaType: string | null } {
-  if (!message.type || !MEDIA_TYPES.has(message.type)) return { mediaId: null, mediaType: null };
-  const media = message[message.type] as { id?: unknown; mime_type?: unknown } | undefined;
+export function messageMedia(message: { type?: string; [key: string]: unknown }): {
+  mediaId: string | null;
+  mediaType: string | null;
+  mediaName: string | null;
+} {
+  if (!message.type || !MEDIA_TYPES.has(message.type)) return { mediaId: null, mediaType: null, mediaName: null };
+  const media = message[message.type] as { id?: unknown; mime_type?: unknown; filename?: unknown } | undefined;
   return {
     mediaId: typeof media?.id === "string" ? media.id : null,
     mediaType: typeof media?.mime_type === "string" ? media.mime_type : message.type,
+    mediaName: typeof media?.filename === "string" && media.filename.trim() ? media.filename.trim().slice(0, 240) : null,
   };
 }
 
@@ -246,7 +300,15 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
       // Scritti dal telefono (app WhatsApp Business): finiscono nella chat come messaggi del centro.
       // Niente automazioni: li ha scritti una persona.
       for (const echo of value.message_echoes ?? []) {
-        if (!echo.to || !echo.id || echo.type === "reaction") continue;
+        // Reazione messa dal telefono: va sotto la bolla, come reazione del centro.
+        if (echo.type === "reaction") {
+          const reaction = echo.reaction as { message_id?: string; emoji?: string } | undefined;
+          if (reaction?.message_id) {
+            await prisma.whatsappMessage.updateMany({ where: { tenantId, wamid: reaction.message_id }, data: { myReaction: reaction.emoji || null } });
+          }
+          continue;
+        }
+        if (!echo.to || !echo.id) continue;
         const known = await prisma.whatsappMessage.findUnique({ where: { wamid: echo.id }, select: { id: true } });
         if (known) continue;
         const phone = normalizePhoneForWhatsapp(echo.to);

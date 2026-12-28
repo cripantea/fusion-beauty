@@ -648,6 +648,10 @@ model WhatsappMessage {
   /// Foto, vocale, video o documento: id del file su Meta (si scarica tramite Fusion WA) e tipo.
   mediaId      String?
   mediaType    String?
+  /// File mandato da Fusion Beauty (foto, vocale, documento…): chiave nell'archivio locale.
+  mediaKey     String?
+  /// Nome del documento (es. "preventivo.pdf").
+  mediaName    String?
   wamid        String?               @unique
   error        String?
   /// Evita doppi invii automatici (es. "reminder:<appointmentId>").
@@ -659,6 +663,8 @@ model WhatsappMessage {
   replyToWamid String?
   /// Reazione della cliente a questo messaggio (emoji), come sotto la bolla su WhatsApp.
   reaction     String?
+  /// Reazione del centro a questo messaggio (emoji).
+  myReaction   String?
   createdAt    DateTime              @default(now())
 
   tenant            Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)

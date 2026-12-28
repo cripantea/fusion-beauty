@@ -26,6 +26,11 @@ function resolveKey(key: string) {
   return fullPath;
 }
 
+/** Percorso del file sul disco (per stat e letture parziali). */
+export function storagePath(key: string) {
+  return resolveKey(key);
+}
+
 export async function writeStorageFile(key: string, data: Buffer): Promise<void> {
   const fullPath = resolveKey(key);
   await mkdir(path.dirname(fullPath), { recursive: true });

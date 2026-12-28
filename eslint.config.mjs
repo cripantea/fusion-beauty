@@ -13,6 +13,8 @@ const eslintConfig = defineConfig([
     "build/**",
     "next-env.d.ts",
     ".claude/**",
+    // Encoder dei vocali (libopus compilato, copiato da opus-recorder).
+    "public/whatsapp/opus-encoder.min.js",
   ]),
 ]);
 

@@ -3,13 +3,23 @@ import type { NextRequest } from "next/server";
 import { getTenantContext, TenantContextError } from "@/lib/auth-context";
 import { fetchMedia } from "@/lib/fusion-wa";
 import { prisma } from "@/lib/prisma";
+import { readStorageFile } from "@/lib/storage";
+import { extensionFor, isOutgoingKey } from "@/lib/whatsapp-files";
+
+/** Si aprono nel browser solo i tipi innocui; il resto (es. una pagina html mandata come documento) si scarica. */
+const INLINE_SAFE = /^(image\/(jpeg|png|webp|gif)|video\/(mp4|3gpp|quicktime)|audio\/[\w.+-]+|application\/pdf|text\/plain)$/;
+
+function safeType(mime: string | null) {
+  const base = (mime ?? "").split(";")[0]!.trim().toLowerCase();
+  return INLINE_SAFE.test(base) ? (mime ?? base) : null;
+}
 
 /**
- * Foto o vocale di un messaggio WhatsApp, per vederlo/ascoltarlo in Messaggi.
- * Il file sta su Meta: lo scarica Fusion WA (che ha il token) e qui si gira al browser.
- * Meta tiene i file circa 30 giorni.
+ * Foto, vocale, video o documento di un messaggio WhatsApp, per vederlo in Messaggi.
+ * Quelli mandati da qui stanno nel nostro archivio; quelli ricevuti stanno su Meta:
+ * li scarica Fusion WA (che ha il token) e qui si girano al browser. Meta tiene i file circa 30 giorni.
  */
-export async function GET(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   let tenantId: string;
   try {
     ({ tenantId } = await getTenantContext());
@@ -19,17 +29,57 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   }
 
   const { id } = await params;
-  const message = await prisma.whatsappMessage.findFirst({ where: { id, tenantId }, select: { mediaId: true } });
-  if (!message?.mediaId) return new Response("Not found", { status: 404 });
+  const message = await prisma.whatsappMessage.findFirst({
+    where: { id, tenantId },
+    select: { mediaId: true, mediaKey: true, mediaType: true, mediaName: true },
+  });
+  if (!message?.mediaId && !message?.mediaKey) return new Response("Not found", { status: 404 });
 
-  const upstream = await fetchMedia(tenantId, message.mediaId);
+  const filename = message.mediaName ?? `whatsapp.${extensionFor(message.mediaType ?? "", null)}`;
+  const dispositionFor = (mime: string | null) =>
+    `${request.nextUrl.searchParams.has("download") || !safeType(mime) ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(filename)}`;
+
+  if (message.mediaKey && isOutgoingKey(message.mediaKey)) {
+    let bytes: Buffer;
+    try {
+      bytes = await readStorageFile(message.mediaKey);
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+    const headers = {
+      "Content-Type": safeType(message.mediaType) ?? "application/octet-stream",
+      "Cache-Control": "private, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
+      "Accept-Ranges": "bytes",
+      "Content-Disposition": dispositionFor(message.mediaType),
+    };
+    // Safari chiede i video a pezzi (Range): senza 206 non li riproduce.
+    const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get("range") ?? "");
+    if (range && (range[1] || range[2])) {
+      const size = bytes.byteLength;
+      const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+      const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+      if (start >= size || start > end) {
+        return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+      }
+      return new Response(new Uint8Array(bytes.subarray(start, end + 1)), {
+        status: 206,
+        headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1) },
+      });
+    }
+    return new Response(new Uint8Array(bytes), { headers: { ...headers, "Content-Length": String(bytes.byteLength) } });
+  }
+
+  const upstream = await fetchMedia(tenantId, message.mediaId!);
   if (!upstream?.ok || !upstream.body) return new Response("Media unavailable", { status: upstream?.status === 415 ? 415 : 502 });
 
+  const upstreamType = upstream.headers.get("content-type");
   return new Response(upstream.body, {
     headers: {
-      "Content-Type": upstream.headers.get("content-type") ?? "application/octet-stream",
+      "Content-Type": safeType(upstreamType) ?? "application/octet-stream",
       "Cache-Control": "private, max-age=3600",
       "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": dispositionFor(upstreamType),
     },
   });
 }
