@@ -4,7 +4,8 @@ import { getTenantContext, TenantContextError } from "@/lib/auth-context";
 import { fetchMedia } from "@/lib/fusion-wa";
 import { prisma } from "@/lib/prisma";
 import { readStorageFile } from "@/lib/storage";
-import { extensionFor, isOutgoingKey } from "@/lib/whatsapp-files";
+import { extensionFor, isStoredKey } from "@/lib/whatsapp-files";
+import { storeMessageFile } from "@/lib/whatsapp-media-archive";
 
 /** Si aprono nel browser solo i tipi innocui; il resto (es. una pagina html mandata come documento) si scarica. */
 const INLINE_SAFE = /^(image\/(jpeg|png|webp|gif)|video\/(mp4|3gpp|quicktime)|audio\/[\w.+-]+|application\/pdf|text\/plain)$/;
@@ -16,8 +17,8 @@ function safeType(mime: string | null) {
 
 /**
  * Foto, vocale, video o documento di un messaggio WhatsApp, per vederlo in Messaggi.
- * Quelli mandati da qui stanno nel nostro archivio; quelli ricevuti stanno su Meta:
- * li scarica Fusion WA (che ha il token) e qui si girano al browser. Meta tiene i file circa 30 giorni.
+ * Stanno nel nostro archivio (mandati da qui o ricevuti e già copiati). Un file ricevuto non
+ * ancora copiato si prende da Meta tramite Fusion WA e si salva subito: Meta lo tiene circa 30 giorni.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   let tenantId: string;
@@ -39,7 +40,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const dispositionFor = (mime: string | null) =>
     `${request.nextUrl.searchParams.has("download") || !safeType(mime) ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(filename)}`;
 
-  if (message.mediaKey && isOutgoingKey(message.mediaKey)) {
+  if (message.mediaKey && isStoredKey(message.mediaKey)) {
     let bytes: Buffer;
     try {
       bytes = await readStorageFile(message.mediaKey);
@@ -74,7 +75,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (!upstream?.ok || !upstream.body) return new Response("Media unavailable", { status: upstream?.status === 415 ? 415 : 502 });
 
   const upstreamType = upstream.headers.get("content-type");
-  return new Response(upstream.body, {
+  const bytes = Buffer.from(await upstream.arrayBuffer());
+  await storeMessageFile(id, bytes, upstreamType, message.mediaName).catch((err) => console.error("[whatsapp media] file non salvato:", err));
+  return new Response(new Uint8Array(bytes), {
     headers: {
       "Content-Type": safeType(upstreamType) ?? "application/octet-stream",
       "Cache-Control": "private, max-age=3600",

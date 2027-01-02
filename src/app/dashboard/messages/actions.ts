@@ -54,6 +54,8 @@ export type MessageDTO = {
   reaction: string | null;
   /** Reazione del centro (emoji). */
   myReaction: string | null;
+  /** Modificato dopo l'invio. */
+  edited: boolean;
   /** Si può rispondere citandolo o reagire (ha un id WhatsApp). */
   canQuote: boolean;
   error: string | null;
@@ -204,6 +206,7 @@ export async function getThread(phone: string): Promise<ThreadDTO> {
           : null,
         reaction: m.reaction,
         myReaction: m.myReaction,
+        edited: m.edited,
         canQuote: Boolean(m.wamid) && m.status !== "FAILED",
         error: m.error,
         createdAt: m.createdAt.toISOString(),
@@ -256,6 +259,7 @@ export async function sendReply(
         : null,
       reaction: null,
       myReaction: null,
+      edited: false,
       canQuote: true,
       error: null,
       createdAt: new Date().toISOString(),

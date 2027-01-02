@@ -86,6 +86,20 @@ export function isOutgoingKey(key: string) {
   return key.startsWith(`${PREFIX}/`) && NAME_RE.test(key.slice(PREFIX.length + 1));
 }
 
+/** File ricevuti (dalla cliente, dal telefono del centro o dallo storico), copiati da Meta per sempre. */
+const INCOMING_PREFIX = "wa-in";
+
+export async function saveIncomingFile(bytes: Buffer, mime: string, filename?: string | null) {
+  const key = `${INCOMING_PREFIX}/${randomBytes(24).toString("hex")}.${extensionFor(mime, filename)}`;
+  await writeStorageFile(key, bytes);
+  return key;
+}
+
+/** Chiave di un file nel nostro archivio (mandato da qui o ricevuto e salvato). */
+export function isStoredKey(key: string) {
+  return isOutgoingKey(key) || (key.startsWith(`${INCOMING_PREFIX}/`) && NAME_RE.test(key.slice(INCOMING_PREFIX.length + 1)));
+}
+
 /** Per "Riprova": il file torna scaricabile da Fusion WA per altre due ore. Restituisce il nome pubblico. */
 export async function refreshPublicFile(key: string): Promise<string | null> {
   if (!isOutgoingKey(key)) return null;

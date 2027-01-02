@@ -1,8 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 
-import { NextResponse, type NextRequest } from "next/server";
+import { after, NextResponse, type NextRequest } from "next/server";
 
 import { ingestWebhookPayload } from "@/lib/whatsapp";
+import { archivePendingMedia } from "@/lib/whatsapp-media-archive";
 
 /**
  * Webhook Meta inoltrato da Fusion WA (URL impostato nell'App "Fusion Beauty" su
@@ -36,5 +37,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Processing failed" }, { status: 500 });
   }
 
+  // foto e documenti arrivati: copia nel nostro archivio prima che Meta li cancelli
+  after(() => archivePendingMedia().catch((err) => console.error("[whatsapp webhook] archivio file non riuscito:", err)));
   return NextResponse.json({ ok: true });
 }

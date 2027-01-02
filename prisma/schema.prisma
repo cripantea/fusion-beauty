@@ -665,6 +665,10 @@ model WhatsappMessage {
   reaction     String?
   /// Reazione del centro a questo messaggio (emoji).
   myReaction   String?
+  /// Modificato dopo l'invio (su WhatsApp: "Modificato").
+  edited       Boolean               @default(false)
+  /// Tentativi di copiare il file ricevuto da Meta nel nostro archivio (mediaKey).
+  mediaAttempts Int                  @default(0)
   createdAt    DateTime              @default(now())
 
   tenant            Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)

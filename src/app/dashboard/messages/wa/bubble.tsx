@@ -92,6 +92,7 @@ export function Bubble({
 
   const meta = (
     <span className={cn("flex items-center gap-1 text-[11px] leading-none whitespace-nowrap", imageOnly ? "text-white" : "text-[var(--wa-muted)]")}>
+      {message.edited ? <span>Modificato</span> : null}
       {clock(message.createdAt)}
       {outbound ? <Ticks status={status} className={imageOnly && status !== "READ" ? "text-white" : undefined} /> : null}
     </span>

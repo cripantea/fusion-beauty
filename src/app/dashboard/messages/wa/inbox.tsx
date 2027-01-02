@@ -325,6 +325,7 @@ export function Inbox({
       replyTo: replyTo ? { id: replyTo.id, direction: replyTo.outbound ? "OUTBOUND" : "INBOUND", body: replyTo.body, media: replyTo.media } : null,
       reaction: null,
       myReaction: null,
+      edited: false,
       canQuote: false,
       error: null,
       createdAt: new Date().toISOString(),

@@ -159,7 +159,7 @@ export async function sendWhatsappTemplate(
 // ── Messaggi in arrivo (webhook Meta inoltrato da Fusion WA) ─────────────────
 
 type MetaValue = {
-  metadata?: { phone_number_id?: string };
+  metadata?: { phone_number_id?: string; display_phone_number?: string };
   /** Storico chat dell'app WhatsApp Business (Coexistence), inviato una volta dopo il collegamento. */
   history?: {
     metadata?: { phase?: number | string; chunk_order?: number | string; progress?: number | string };
@@ -200,8 +200,31 @@ export function inboundMessageText(message: { type?: string; [key: string]: unkn
   // Meta non passa il contenuto di alcuni messaggi (es. gli avvisi con template mandati da un'altra azienda):
   // sul telefono si leggono, qui arriva solo il segnaposto.
   if (message.type === "unsupported") return "Messaggio che si legge solo su WhatsApp dal telefono";
+  // Storico dell'app: il file arriva dopo, a parte, e solo per quelli recenti (vedi attachHistoryMedia).
+  if (message.type === "media_placeholder") return HISTORY_MEDIA_MISSING;
   const caption = str(obj(message[message.type ?? ""]).caption);
   return [labels[message.type ?? ""] ?? `[Messaggio ${message.type}]`, caption].filter(Boolean).join(" · ");
+}
+
+export const HISTORY_MEDIA_MISSING = "📎 Foto o file dallo storico (WhatsApp non l'ha inviato)";
+
+/**
+ * Messaggio modificato dopo l'invio (type "edit"): cambia il testo di quello
+ * originale, non è un messaggio nuovo. Forma Meta: edit.original_message_id
+ * ed edit.message con il contenuto nuovo (testo, o didascalia di un file).
+ */
+export function messageEditOf(message: { type?: string; [key: string]: unknown }): { originalWamid: string; body: string } | null {
+  if (message.type !== "edit") return null;
+  const edit = (message.edit ?? {}) as { original_message_id?: unknown; message?: { type?: string; [key: string]: unknown } };
+  const original = typeof edit.original_message_id === "string" ? edit.original_message_id : (message.context as { id?: string } | undefined)?.id;
+  const inner = edit.message;
+  if (!original || !inner?.type) return null;
+  const body = inboundMessageText(inner);
+  return body.trim() && !body.startsWith("[Messaggio") ? { originalWamid: original, body } : null;
+}
+
+async function applyEdit(tenantId: string, edit: { originalWamid: string; body: string }) {
+  await prisma.whatsappMessage.updateMany({ where: { tenantId, wamid: edit.originalWamid }, data: { body: edit.body, edited: true } });
 }
 
 const MEDIA_TYPES = new Set(["image", "audio", "video", "document", "sticker"]);
@@ -223,7 +246,7 @@ export function messageMedia(message: { type?: string; [key: string]: unknown })
 
 const STATUS_RANK = { SENT: 1, DELIVERED: 2, READ: 3, FAILED: 4, RECEIVED: 0 } as const;
 
-export async function ingestWebhookPayload(payload: { entry?: { changes?: { value?: MetaValue }[] }[] }) {
+export async function ingestWebhookPayload(payload: { entry?: { changes?: { field?: string; value?: MetaValue }[] }[] }) {
   for (const entry of payload.entry ?? []) {
     for (const change of entry.changes ?? []) {
       const value = change.value;
@@ -232,6 +255,13 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
       const connection = await prisma.whatsappConnection.findUnique({ where: { phoneNumberId } });
       if (!connection) continue;
       const tenantId = connection.tenantId;
+
+      // Storico dell'app: dopo i blocchi con le conversazioni Meta manda a parte i file
+      // (stesso wamid del segnaposto). Non sono messaggi nuovi: niente automazioni.
+      if (change.field === "history" && !value.history?.length) {
+        await attachHistoryMedia(tenantId, value);
+        continue;
+      }
 
       for (const message of value.messages ?? []) {
         if (!message.from || !message.id) continue;
@@ -244,6 +274,11 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
               data: { reaction: reaction.emoji || null },
             });
           }
+          continue;
+        }
+        const edit = messageEditOf(message);
+        if (edit || message.type === "edit") {
+          if (edit) await applyEdit(tenantId, edit);
           continue;
         }
         const phone = normalizePhoneForWhatsapp(message.from);
@@ -309,6 +344,11 @@ export async function ingestWebhookPayload(payload: { entry?: { changes?: { valu
           continue;
         }
         if (!echo.to || !echo.id) continue;
+        const echoEdit = messageEditOf(echo);
+        if (echoEdit || echo.type === "edit") {
+          if (echoEdit) await applyEdit(tenantId, echoEdit);
+          continue;
+        }
         const known = await prisma.whatsappMessage.findUnique({ where: { wamid: echo.id }, select: { id: true } });
         if (known) continue;
         const phone = normalizePhoneForWhatsapp(echo.to);
@@ -422,6 +462,7 @@ async function importHistory(tenantId: string, value: MetaValue) {
     error: "FAILED",
     failed: "FAILED",
   };
+  const edits: { originalWamid: string; body: string }[] = [];
   for (const chunk of value.history ?? []) {
     for (const thread of chunk.threads ?? []) {
       if (!thread.id) continue;
@@ -429,6 +470,11 @@ async function importHistory(tenantId: string, value: MetaValue) {
       const clientId = await findClientIdByPhone(tenantId, customer);
       for (const message of thread.messages ?? []) {
         if (!message.id || message.type === "reaction") continue;
+        if (message.type === "edit") {
+          const edit = messageEditOf(message);
+          if (edit) edits.push(edit);
+          continue;
+        }
         const inbound = message.from ? normalizePhoneForWhatsapp(message.from) === customer : true;
         const createdAt = message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date();
         const known = await prisma.whatsappMessage.findUnique({ where: { wamid: message.id }, select: { id: true } });
@@ -449,5 +495,52 @@ async function importHistory(tenantId: string, value: MetaValue) {
         });
       }
     }
+  }
+  // modifiche fatte dal telefono: testo nuovo sul messaggio originale
+  for (const edit of edits) await applyEdit(tenantId, edit);
+}
+
+/**
+ * File dello storico (webhook "history" con value.messages / value.message_echoes):
+ * si attaccano al messaggio segnaposto con lo stesso wamid; se il messaggio non c'è
+ * ancora si crea, già letto. Il file poi lo salva l'archivio (archiveIncomingMedia).
+ */
+async function attachHistoryMedia(tenantId: string, value: MetaValue) {
+  const business = (value.metadata?.display_phone_number ?? "").replace(/\D/g, "");
+  const items = [
+    ...(value.messages ?? []).map((m) => ({ m, echo: false })),
+    ...(value.message_echoes ?? []).map((m) => ({ m, echo: true })),
+  ];
+  for (const { m, echo } of items) {
+    if (!m.id || !m.type) continue;
+    const media = messageMedia(m);
+    if (!media.mediaId) continue;
+    const body = inboundMessageText(m);
+    const existing = await prisma.whatsappMessage.findUnique({ where: { wamid: m.id }, select: { id: true, tenantId: true, mediaId: true, mediaKey: true } });
+    if (existing) {
+      if (existing.tenantId !== tenantId || existing.mediaKey) continue;
+      await prisma.whatsappMessage.update({ where: { id: existing.id }, data: { body, ...media, mediaAttempts: 0 } });
+      continue;
+    }
+    const from = (m.from ?? "").replace(/\D/g, "");
+    const outbound = echo || (business !== "" && from === business);
+    const raw = outbound ? (m as { to?: string }).to : m.from;
+    if (!raw) continue;
+    const phone = normalizePhoneForWhatsapp(raw);
+    const createdAt = m.timestamp ? new Date(Number(m.timestamp) * 1000) : new Date();
+    await prisma.whatsappMessage.create({
+      data: {
+        tenantId,
+        clientId: await findClientIdByPhone(tenantId, phone),
+        phone,
+        direction: outbound ? "OUTBOUND" : "INBOUND",
+        status: outbound ? "DELIVERED" : "RECEIVED",
+        body,
+        ...media,
+        wamid: m.id,
+        readAt: outbound ? null : createdAt,
+        createdAt,
+      },
+    });
   }
 }
